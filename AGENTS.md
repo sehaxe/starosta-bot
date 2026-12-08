@@ -13,7 +13,7 @@
 ## Product rules
 
 - Default path = fewest taps: all present / all absent, then "Подробнее" for the exception.
-- A student may correct their own mark for 5 minutes. After that only the starosta.
+- A student may correct their own mark until the starosta pushes it to IIS. After push only the starosta can change it.
 - Existing starosta marks cannot be overwritten by a student.
 - A student must be in the lesson roster (subgroup) to mark themselves.
 - The daily message is 08:00 Europe/Minsk; reminder 18:00; one per day.

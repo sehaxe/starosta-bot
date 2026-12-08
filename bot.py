@@ -59,6 +59,10 @@ class Config:
     daily_hour: int
     daily_minute: int
     remind_hour: int
+    nudge_hour: int
+    nudge_max: int
+    end_hour: int
+    end_minute: int
     timezone: str
 
     @classmethod
@@ -79,6 +83,10 @@ class Config:
             daily_hour=int(env("DAILY_HOUR", "8") or 8),
             daily_minute=int(env("DAILY_MINUTE", "0") or 0),
             remind_hour=int(env("REMIND_HOUR", "18") or 18),
+            nudge_hour=int(env("NUDGE_HOUR", "13") or 13),
+            nudge_max=int(env("NUDGE_MAX", "4") or 4),
+            end_hour=int(env("END_HOUR", "15") or 15),
+            end_minute=int(env("END_MINUTE", "0") or 0),
             timezone=env("TZ", "Europe/Minsk"),
         )
 
@@ -484,12 +492,8 @@ class Bot:
         if old and not self.is_owner(tg_id):
             if old["source"] == "starosta":
                 return False, "Староста уже отметил тебя — напиши ему, если ошибка"
-            try:
-                changed = datetime.fromisoformat(str(old["updated_at"]))
-                if (datetime.now().astimezone() - changed).total_seconds() > 300:
-                    return False, "Прошло больше 5 минут — напиши старосте, чтобы исправил"
-            except ValueError:
-                pass
+            if self.db.already_omitted(lesson_id, int(st["student_id"])):
+                return False, "Этот пропуск уже отправлен в ИИС — исправляет только староста"
         if status == "absent_disrespectful" and self.db.active_spravka(int(st["student_id"]), les["date"]):
             self.db.set_attendance(lesson_id, int(st["student_id"]), "absent_respectful", "self")
             self.db.note_response(lesson_id, int(st["student_id"]))
@@ -533,6 +537,92 @@ class Bot:
         if errors:
             parts.append("Не вышло:\n" + "\n".join(errors[:5]))
         self.tg.send(tg_id, "\n".join(parts))
+
+    def peer_mark(self, tg_id: int, target_id: int, day: str, status: str) -> None:
+        actor = self.student(tg_id)
+        target = self.db.student_by_id(target_id)
+        if not actor:
+            self.tg.send(tg_id, "Сначала регистрация: /start")
+            return
+        if not target or not target["active"]:
+            self.tg.send(tg_id, "Студент не найден.")
+            return
+        if day != today_iso(self.cfg.timezone):
+            self.tg.send(tg_id, "Только сегодняшние пары.")
+            return
+        lessons = self.lessons_for_student(target, day)
+        if not lessons:
+            self.tg.send(tg_id, "У него сегодня нет пар.")
+            return
+        marked = 0
+        blocked = 0
+        for les in lessons:
+            old = self.db.attendance_for(int(les["lesson_id"])).get(target_id)
+            if old and str(old["source"]) in {"self", "starosta"}:
+                blocked += 1
+                continue
+            eff = status
+            if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
+                eff = "absent_respectful"
+            self.db.set_attendance(int(les["lesson_id"]), target_id, eff, f"peer:{tg_id}")
+            marked += 1
+        self.db.audit(tg_id, "peer_mark", {"target": target_id, "status": status, "n": marked})
+        self.tg.send(tg_id, f"Отметил {target['fio']}: {marked} пар.")
+        if blocked:
+            self.tg.send(tg_id, f"Не трогал уже подтверждённые: {blocked}.")
+        target_tg = int(target["telegram_id"] or 0)
+        if target_tg and target_tg != tg_id:
+            try:
+                self.tg.send(
+                    target_tg,
+                    f"Тебя отметил одногруппник: {marked} пар.\n"
+                    "Если это ошибка — открой /me и исправь.",
+                )
+            except RuntimeError:
+                pass
+
+    def peer_detail(self, tg_id: int, target_id: int, day: str) -> None:
+        actor = self.student(tg_id)
+        target = self.db.student_by_id(target_id)
+        if not actor or not target or not target["active"]:
+            self.tg.send(tg_id, "Сначала регистрация: /start")
+            return
+        lessons = self.lessons_for_student(target, day)
+        if not lessons:
+            self.tg.send(tg_id, "У него сегодня нет пар.")
+            return
+        self.tg.send(tg_id, f"{target['fio']}, {day}:")
+        for les in lessons:
+            self.tg.send(
+                tg_id,
+                f"{les['subject']} {les['lesson_type']} ({les['hours']} ч)",
+                keyboard([[
+                    ("Был", f"peeratt:{target_id}:{les['lesson_id']}:p"),
+                    ("Нет", f"peeratt:{target_id}:{les['lesson_id']}:n"),
+                    ("Нет уваж.", f"peeratt:{target_id}:{les['lesson_id']}:r"),
+                ]]),
+            )
+
+    def peer_single(self, tg_id: int, target_id: int, lesson_id: int, status: str) -> None:
+        actor = self.student(tg_id)
+        target = self.db.student_by_id(target_id)
+        les = self.db.lesson(lesson_id)
+        if not actor or not target or not les:
+            self.tg.send(tg_id, "Не нашёл студента или пару.")
+            return
+        if target_id not in {int(x["student_id"]) for x in self.db.roster_for_lesson(les)}:
+            self.tg.send(tg_id, "Он не в списке этой пары.")
+            return
+        old = self.db.attendance_for(lesson_id).get(target_id)
+        if old and str(old["source"]) in {"self", "starosta"}:
+            self.tg.send(tg_id, "Эта отметка уже подтверждена — не трогаю.")
+            return
+        eff = status
+        if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
+            eff = "absent_respectful"
+        self.db.set_attendance(lesson_id, target_id, eff, f"peer:{tg_id}")
+        self.db.audit(tg_id, "peer_single", {"target": target_id, "lesson": lesson_id, "status": eff})
+        self.tg.send(tg_id, f"Записал: {target['fio']} — {les['subject']} {les['lesson_type']}.")
 
     def me(self, tg_id: int, day: str | None = None, detail: bool = False) -> None:
         st = self.student(tg_id)
@@ -698,6 +788,74 @@ class Bot:
                 LOG.warning("remind dm %s: %s", st["student_id"], exc)
         if sent:
             self.db.set_setting("last_remind", key)
+
+    def maybe_nudge(self) -> None:
+        if not self.cfg.group_chat_id:
+            return
+        now = datetime.now(self.tz)
+        key = f"{now.date().isoformat()} {self.cfg.nudge_hour:02d}"
+        if now.hour < self.cfg.nudge_hour:
+            return
+        if self.db.setting("last_nudge") == key:
+            return
+        day = now.date().isoformat()
+        targets = []
+        for st in self.db.roster():
+            if not st["telegram_id"] or int(st["telegram_id"]) == self.cfg.owner_id:
+                continue
+            lessons = self.lessons_for_student(st, day)
+            if not lessons:
+                continue
+            has_self = False
+            for l in lessons:
+                rec = self.db.attendance_for(int(l["lesson_id"])).get(int(st["student_id"]))
+                if rec and str(rec["source"]) == "self":
+                    has_self = True
+                    break
+            if has_self:
+                continue
+            targets.append(st)
+        for st in targets[:self.cfg.nudge_max]:
+            sid = int(st["student_id"])
+            self.tg.send(
+                self.cfg.group_chat_id,
+                f"Наш сладкий пирожочек {short(st['fio'])} с нами? 🥺\n"
+                "По данным бота сегодня ещё не отмечался.",
+                keyboard([
+                    [("Да, с нами", f"peer:{sid}:p"), ("Нет", f"peer:{sid}:n")],
+                    [("Нет, уваж.", f"peer:{sid}:r"), ("Подробнее", f"peer:{sid}:d")],
+                ]),
+                self.cfg.group_thread_id,
+            )
+        if targets:
+            self.db.set_setting("last_nudge", key)
+
+    def maybe_end(self) -> None:
+        if not self.cfg.owner_id:
+            return
+        now = datetime.now(self.tz)
+        key = f"{now.date().isoformat()} {self.cfg.end_hour:02d}:{self.cfg.end_minute:02d}"
+        if now.strftime("%H:%M") < f"{self.cfg.end_hour:02d}:{self.cfg.end_minute:02d}":
+            return
+        if self.db.setting("last_end") == key:
+            return
+        lessons = self.db.lessons_on(now.date().isoformat())
+        if not lessons:
+            self.db.set_setting("last_end", key)
+            return
+        left = self.unmarked_today()
+        text = (
+            f"Пары закончились. Не отмечено: {left} чел.\n"
+            "Если что-то забыл — открой сводку и поставь."
+        )
+        try:
+            self.tg.send(
+                self.cfg.owner_id, text,
+                keyboard([[("Открыть сводку", "today")]]),
+            )
+            self.db.set_setting("last_end", key)
+        except RuntimeError as exc:
+            LOG.warning("end reminder: %s", exc)
 
     # ---- bulk attendance --------------------------------------------------
     def bulk(self, tg_id: int, lesson_id: int, scope: str, status: str) -> None:
@@ -1206,12 +1364,33 @@ class Bot:
                 self.tg.answer(cb_id, "")
                 self.me(tg_id, parts[1], detail=True)
                 return
+            if parts[0] == "peer":
+                sid = int(parts[1])
+                action = parts[2]
+                if action == "d":
+                    self.tg.answer(cb_id, "")
+                    self.peer_detail(tg_id, sid, today_iso(self.cfg.timezone))
+                else:
+                    self.tg.answer(cb_id, "Записываю")
+                    self.peer_mark(tg_id, sid, today_iso(self.cfg.timezone), {
+                        "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
+                    }[action])
+                return
+            if parts[0] == "peeratt":
+                self.tg.answer(cb_id, "Записал")
+                self.peer_single(tg_id, int(parts[1]), int(parts[2]), {
+                    "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
+                }[parts[3]])
+                return
             if not self.is_owner(tg_id):
                 self.tg.answer(cb_id, "Только староста", True)
                 return
             if parts[0] == "open":
                 self.tg.answer(cb_id, "")
                 self.open_lesson(tg_id, int(parts[1]))
+            elif parts[0] == "today":
+                self.tg.answer(cb_id, "")
+                self.today(tg_id)
             elif parts[0] == "present":
                 self.tg.answer(cb_id, "")
                 self.present(tg_id, int(parts[1]))
@@ -1246,6 +1425,8 @@ class Bot:
         self.apply_subgroups()
         self.maybe_daily()
         self.maybe_remind()
+        self.maybe_nudge()
+        self.maybe_end()
         while True:
             try:
                 updates = self.tg.get_updates(self.offset) or []
@@ -1265,6 +1446,8 @@ class Bot:
             try:
                 self.maybe_daily()
                 self.maybe_remind()
+                self.maybe_nudge()
+                self.maybe_end()
             except Exception as exc:  # noqa: BLE001
                 LOG.exception("daily failed: %s", exc)
 
