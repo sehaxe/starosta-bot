@@ -1,0 +1,66 @@
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+
+from bot import Config, parse_day
+from db import Db, normalize_fio
+
+
+def cfg() -> Config:
+    return Config(
+        token="x", group_chat_id=-1, group_thread_id=0, owner_id=1,
+        headman_fio="Дерновский Арсений Павлович", group_name="658304",
+        iis_login="", iis_password="", iis_write=False,
+        daily_hour=8, daily_minute=0, remind_hour=18, timezone="Europe/Minsk",
+    )
+
+
+class CoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = Db(Path(self.tmp.name) / "test.sqlite3")
+        self.db.sync_roster([
+            {"studentId": 1, "fullName": "Иванов Иван Иванович", "educationInfo": {"status": None}},
+            {"studentId": 2, "fullName": "Петров Пётр Петрович", "educationInfo": {"status": None}},
+            {"studentId": 3, "fullName": "Сидоров Сидор Сидорович", "educationInfo": {"status": "EXPELLED"}},
+        ])
+        self.db.upsert_lesson({
+            "lesson_id": 100, "term_hours_id": 1, "date": date.today().isoformat(),
+            "subject": "АиЛОЦУ", "lesson_type": "ПЗ", "hours": 2, "subgroup": 0,
+        })
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def test_normalize(self):
+        self.assertEqual(normalize_fio("  Петров  Пётр. "), "петров петр")
+
+    def test_roster_and_expelled(self):
+        self.assertEqual(len(self.db.roster()), 2)
+        self.assertIsNone(self.db.find_student_by_fio("Сидоров Сидор Сидорович"))
+
+    def test_register_and_attendance(self):
+        self.db.register(10, 1, 1, "student")
+        self.assertEqual(self.db.student_by_telegram(10)["fio"], "Иванов Иван Иванович")
+        self.assertTrue(self.db.active_spravka(1, date.today().isoformat()) is False)
+        self.db.add_spravka(1, "2026-01-01", "2026-01-10")
+        self.assertTrue(self.db.active_spravka(1, "2026-01-05"))
+        self.assertFalse(self.db.active_spravka(1, "2026-01-11"))
+        self.db.set_attendance(100, 1, "absent_respectful", "self")
+        self.assertEqual(self.db.attendance_for(100)[1]["status"], "absent_respectful")
+
+    def test_existing_iis_skip(self):
+        self.db.add_iis_omissions([{"lesson_id": 100, "student_id": 1, "hours": 2, "respectful": False}])
+        self.assertTrue(self.db.already_omitted(100, 1))
+        self.assertFalse(self.db.already_omitted(100, 2))
+
+    def test_parse_day(self):
+        self.assertEqual(parse_day("08.12.2026"), "2026-12-08")
+        self.assertEqual(parse_day("2026-12-08"), "2026-12-08")
+        self.assertIsNone(parse_day("8 декабря"))
+
+
+if __name__ == "__main__":
+    unittest.main()

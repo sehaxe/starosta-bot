@@ -1,0 +1,429 @@
+"""SQLite state for the 658304 attendance bot.
+
+Only stdlib.  One file is enough: the bot is single-process and single-group.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from datetime import date, datetime
+from pathlib import Path
+from typing import Any
+
+DB_PATH = Path(__file__).with_name("data") / "bot.sqlite3"
+
+SCHEMA = """
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS students (
+    student_id  INTEGER PRIMARY KEY,
+    fio         TEXT NOT NULL,
+    fio_norm    TEXT NOT NULL UNIQUE,
+    telegram_id INTEGER UNIQUE,
+    subgroup    INTEGER,
+    role        TEXT NOT NULL DEFAULT 'student',
+    active      INTEGER NOT NULL DEFAULT 1,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS lessons (
+    lesson_id      INTEGER PRIMARY KEY,
+    term_hours_id  INTEGER NOT NULL,
+    date           TEXT NOT NULL,
+    subject        TEXT NOT NULL,
+    lesson_type    TEXT NOT NULL,
+    hours          INTEGER NOT NULL,
+    subgroup       INTEGER NOT NULL DEFAULT 0,
+    topic          TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_lessons_date ON lessons(date);
+
+CREATE TABLE IF NOT EXISTS attendance (
+    lesson_id  INTEGER NOT NULL,
+    student_id INTEGER NOT NULL,
+    status     TEXT NOT NULL CHECK (status IN
+        ('present', 'absent_respectful', 'absent_disrespectful')),
+    source     TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (lesson_id, student_id)
+);
+
+CREATE TABLE IF NOT EXISTS iis_omissions (
+    lesson_id  INTEGER NOT NULL,
+    student_id INTEGER NOT NULL,
+    hours      INTEGER NOT NULL,
+    respectful INTEGER NOT NULL DEFAULT 0,
+    synced_at  TEXT NOT NULL,
+    PRIMARY KEY (lesson_id, student_id)
+);
+
+CREATE TABLE IF NOT EXISTS spravki (
+    id         INTEGER PRIMARY KEY,
+    student_id INTEGER NOT NULL,
+    date_from  TEXT NOT NULL,
+    date_to    TEXT NOT NULL,
+    note       TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS states (
+    telegram_id INTEGER PRIMARY KEY,
+    state       TEXT NOT NULL,
+    data        TEXT NOT NULL DEFAULT '{}',
+    updated_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit (
+    id      INTEGER PRIMARY KEY,
+    ts      TEXT NOT NULL,
+    actor   INTEGER,
+    action  TEXT NOT NULL,
+    payload TEXT NOT NULL DEFAULT '{}'
+);
+
+CREATE TABLE IF NOT EXISTS prompts (
+    lesson_id  INTEGER NOT NULL,
+    student_id INTEGER NOT NULL,
+    sent_at    TEXT NOT NULL,
+    PRIMARY KEY (lesson_id, student_id)
+);
+
+CREATE TABLE IF NOT EXISTS responses (
+    lesson_id  INTEGER NOT NULL,
+    student_id INTEGER NOT NULL,
+    seconds    INTEGER NOT NULL,
+    marked_at  TEXT NOT NULL,
+    PRIMARY KEY (lesson_id, student_id)
+);
+"""
+
+
+def now() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def normalize_fio(value: str) -> str:
+    s = value.strip().lower().replace("ё", "е")
+    s = re.sub(r"[.,]", " ", s)
+    s = re.sub(r"\s+", " ", s)
+    return s.strip()
+
+
+class Db:
+    def __init__(self, path: Path | str = DB_PATH) -> None:
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA)
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(lessons)")}
+        if "topic" not in cols:
+            self.conn.execute("ALTER TABLE lessons ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+        self.conn.commit()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    # ---- settings / state -------------------------------------------------
+    def setting(self, key: str, default: str = "") -> str:
+        row = self.conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+        return str(row["value"]) if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "INSERT INTO settings(key,value) VALUES(?,?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+        self.conn.commit()
+
+    def state(self, telegram_id: int) -> tuple[str, dict[str, Any]] | None:
+        row = self.conn.execute(
+            "SELECT state,data FROM states WHERE telegram_id=?", (telegram_id,)
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row["data"])
+        except json.JSONDecodeError:
+            data = {}
+        return str(row["state"]), data if isinstance(data, dict) else {}
+
+    def set_state(self, telegram_id: int, state: str, data: dict | None = None) -> None:
+        self.conn.execute(
+            "INSERT INTO states(telegram_id,state,data,updated_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(telegram_id) DO UPDATE SET state=excluded.state,"
+            "data=excluded.data,updated_at=excluded.updated_at",
+            (telegram_id, state, json.dumps(data or {}, ensure_ascii=False), now()),
+        )
+        self.conn.commit()
+
+    def clear_state(self, telegram_id: int) -> None:
+        self.conn.execute("DELETE FROM states WHERE telegram_id=?", (telegram_id,))
+        self.conn.commit()
+
+    # ---- roster -----------------------------------------------------------
+    def sync_roster(self, rows: list[dict]) -> int:
+        self.conn.execute("UPDATE students SET active=0")
+        for row in rows:
+            sid = int(row["studentId"])
+            fio = str(row.get("fullName") or "").strip()
+            if not sid or not fio:
+                continue
+            info = row.get("educationInfo") or {}
+            status = str(info.get("status") or "")
+            active = 0 if status == "EXPELLED" else 1
+            old = self.conn.execute(
+                "SELECT created_at FROM students WHERE student_id=?", (sid,)
+            ).fetchone()
+            created = str(old["created_at"]) if old else now()
+            self.conn.execute(
+                "INSERT INTO students(student_id,fio,fio_norm,active,created_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(student_id) DO UPDATE SET "
+                "fio=excluded.fio,fio_norm=excluded.fio_norm,active=excluded.active",
+                (sid, fio, normalize_fio(fio), active, created),
+            )
+        self.conn.commit()
+        return len(rows)
+
+    def find_student_by_fio(self, fio: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM students WHERE fio_norm=? AND active=1",
+            (normalize_fio(fio),),
+        ).fetchone()
+
+    def find_by_short_name(self, name: str) -> sqlite3.Row | None:
+        norm = normalize_fio(name)
+        return self.conn.execute(
+            "SELECT * FROM students WHERE active=1 AND "
+            "(fio_norm=? OR fio_norm LIKE ?) ORDER BY fio_norm=? DESC LIMIT 1",
+            (norm, norm + " %", norm),
+        ).fetchone()
+
+    def set_subgroups(self, mapping: dict[int, list[str]]) -> tuple[int, list[str]]:
+        matched = 0
+        missing = []
+        for subgroup, names in mapping.items():
+            for name in names:
+                row = self.find_by_short_name(name)
+                if not row:
+                    missing.append(name)
+                    continue
+                self.conn.execute(
+                    "UPDATE students SET subgroup=? WHERE student_id=?",
+                    (int(subgroup), int(row["student_id"])),
+                )
+                matched += 1
+        self.conn.commit()
+        return matched, missing
+
+    def student_by_telegram(self, telegram_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM students WHERE telegram_id=?", (telegram_id,)
+        ).fetchone()
+
+    def student_by_id(self, student_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM students WHERE student_id=?", (student_id,)
+        ).fetchone()
+
+    def register(self, telegram_id: int, student_id: int, subgroup: int, role: str) -> None:
+        self.conn.execute(
+            "UPDATE students SET telegram_id=?, subgroup=?, role=? WHERE student_id=?",
+            (telegram_id, subgroup, role, student_id),
+        )
+        self.conn.commit()
+
+    def set_subgroup(self, student_id: int, subgroup: int) -> None:
+        self.conn.execute(
+            "UPDATE students SET subgroup=? WHERE student_id=?", (subgroup, student_id)
+        )
+        self.conn.commit()
+
+    def roster(self, active_only: bool = True) -> list[sqlite3.Row]:
+        q = "SELECT * FROM students"
+        if active_only:
+            q += " WHERE active=1"
+        return list(self.conn.execute(q + " ORDER BY fio").fetchall())
+
+    # ---- lessons ----------------------------------------------------------
+    def upsert_lesson(self, lesson: dict) -> None:
+        self.conn.execute(
+            "INSERT INTO lessons(lesson_id,term_hours_id,date,subject,lesson_type,hours,subgroup,topic) "
+            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(lesson_id) DO UPDATE SET "
+            "term_hours_id=excluded.term_hours_id,date=excluded.date,subject=excluded.subject,"
+            "lesson_type=excluded.lesson_type,hours=excluded.hours,subgroup=excluded.subgroup,"
+            "topic=CASE WHEN excluded.topic<>'' THEN excluded.topic ELSE lessons.topic END",
+            (
+                int(lesson["lesson_id"]), int(lesson["term_hours_id"]),
+                str(lesson["date"]), str(lesson["subject"]),
+                str(lesson["lesson_type"]), int(lesson["hours"]),
+                int(lesson.get("subgroup") or 0), str(lesson.get("topic") or ""),
+            ),
+        )
+        self.conn.commit()
+
+    def lesson(self, lesson_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM lessons WHERE lesson_id=?", (lesson_id,)
+        ).fetchone()
+
+    def set_topic(self, lesson_id: int, topic: str) -> None:
+        self.conn.execute("UPDATE lessons SET topic=? WHERE lesson_id=?", (topic, lesson_id))
+        self.conn.commit()
+
+    def lessons_on(self, day: str) -> list[sqlite3.Row]:
+        return list(self.conn.execute(
+            "SELECT * FROM lessons WHERE date=? ORDER BY subject,lesson_type,lesson_id", (day,)
+        ).fetchall())
+
+    # ---- IIS omissions snapshot ------------------------------------------
+    def replace_iis_omissions(self, lesson_ids: list[int], rows: list[dict]) -> None:
+        if lesson_ids:
+            marks = ",".join("?" for _ in lesson_ids)
+            self.conn.execute(f"DELETE FROM iis_omissions WHERE lesson_id IN ({marks})", lesson_ids)
+        ts = now()
+        for r in rows:
+            self.conn.execute(
+                "INSERT INTO iis_omissions(lesson_id,student_id,hours,respectful,synced_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(lesson_id,student_id) DO UPDATE SET "
+                "hours=excluded.hours,respectful=excluded.respectful,synced_at=excluded.synced_at",
+                (int(r["lesson_id"]), int(r["student_id"]), int(r["hours"]),
+                 int(bool(r.get("respectful"))), ts),
+            )
+        self.conn.commit()
+
+    def already_omitted(self, lesson_id: int, student_id: int) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM iis_omissions WHERE lesson_id=? AND student_id=?",
+            (lesson_id, student_id),
+        ).fetchone() is not None
+
+    def add_iis_omissions(self, rows: list[dict]) -> None:
+        ts = now()
+        for r in rows:
+            self.conn.execute(
+                "INSERT INTO iis_omissions(lesson_id,student_id,hours,respectful,synced_at) "
+                "VALUES(?,?,?,?,?) ON CONFLICT(lesson_id,student_id) DO UPDATE SET "
+                "hours=excluded.hours,respectful=excluded.respectful,synced_at=excluded.synced_at",
+                (int(r["lesson_id"]), int(r["student_id"]), int(r["hours"]),
+                 int(bool(r.get("respectful"))), ts),
+            )
+        self.conn.commit()
+
+    # ---- attendance -------------------------------------------------------
+    def set_attendance(self, lesson_id: int, student_id: int, status: str, source: str) -> None:
+        self.conn.execute(
+            "INSERT INTO attendance(lesson_id,student_id,status,source,updated_at) "
+            "VALUES(?,?,?,?,?) ON CONFLICT(lesson_id,student_id) DO UPDATE SET "
+            "status=excluded.status,source=excluded.source,updated_at=excluded.updated_at",
+            (lesson_id, student_id, status, source, now()),
+        )
+        self.conn.commit()
+
+    def attendance_for(self, lesson_id: int) -> dict[int, sqlite3.Row]:
+        rows = self.conn.execute(
+            "SELECT * FROM attendance WHERE lesson_id=?", (lesson_id,)
+        ).fetchall()
+        return {int(r["student_id"]): r for r in rows}
+
+    def roster_for_lesson(self, lesson: sqlite3.Row) -> list[sqlite3.Row]:
+        q = "SELECT * FROM students WHERE active=1"
+        args: list[Any] = []
+        sg = int(lesson["subgroup"] or 0)
+        if sg:
+            q += " AND subgroup=?"
+            args.append(sg)
+        q += " ORDER BY fio"
+        return list(self.conn.execute(q, args).fetchall())
+
+    def set_all_present(self, lesson_id: int, student_ids: list[int], source: str) -> int:
+        for sid in student_ids:
+            self.set_attendance(lesson_id, int(sid), "present", source)
+        return len(student_ids)
+
+    def set_absent(self, lesson_id: int, student_ids: list[int], status: str, source: str) -> int:
+        for sid in student_ids:
+            self.set_attendance(lesson_id, int(sid), status, source)
+        return len(student_ids)
+
+    # ---- spravki ----------------------------------------------------------
+    def add_spravka(self, student_id: int, date_from: str, date_to: str, note: str = "") -> None:
+        self.conn.execute(
+            "INSERT INTO spravki(student_id,date_from,date_to,note,created_at) VALUES(?,?,?,?,?)",
+            (student_id, date_from, date_to, note, now()),
+        )
+        self.conn.commit()
+
+    def active_spravka(self, student_id: int, day: str) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM spravki WHERE student_id=? AND date_from<=? AND date_to>=? LIMIT 1",
+            (student_id, day, day),
+        ).fetchone() is not None
+
+    def spravki(self, student_id: int | None = None) -> list[sqlite3.Row]:
+        if student_id:
+            return list(self.conn.execute(
+                "SELECT s.*, st.fio FROM spravki s JOIN students st ON st.student_id=s.student_id "
+                "WHERE s.student_id=? ORDER BY s.date_from DESC", (student_id,)
+            ).fetchall())
+        return list(self.conn.execute(
+            "SELECT s.*, st.fio FROM spravki s JOIN students st ON st.student_id=s.student_id "
+            "ORDER BY s.date_from DESC"
+        ).fetchall())
+
+    # ---- audit ------------------------------------------------------------
+    def audit(self, actor: int | None, action: str, payload: dict | None = None) -> None:
+        self.conn.execute(
+            "INSERT INTO audit(ts,actor,action,payload) VALUES(?,?,?,?)",
+            (now(), actor, action, json.dumps(payload or {}, ensure_ascii=False)),
+        )
+        self.conn.commit()
+
+    # ---- response time / stats -------------------------------------------
+    def note_prompt(self, lesson_id: int, student_id: int) -> None:
+        self.conn.execute(
+            "INSERT OR IGNORE INTO prompts(lesson_id,student_id,sent_at) VALUES(?,?,?)",
+            (lesson_id, student_id, now()),
+        )
+        self.conn.commit()
+
+    def note_response(self, lesson_id: int, student_id: int) -> None:
+        row = self.conn.execute(
+            "SELECT sent_at FROM prompts WHERE lesson_id=? AND student_id=?",
+            (lesson_id, student_id),
+        ).fetchone()
+        if not row:
+            return
+        try:
+            sent = datetime.fromisoformat(str(row["sent_at"]))
+            seconds = max(0, int((datetime.now().astimezone() - sent).total_seconds()))
+        except ValueError:
+            return
+        self.conn.execute(
+            "INSERT INTO responses(lesson_id,student_id,seconds,marked_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(lesson_id,student_id) DO UPDATE SET seconds=excluded.seconds,"
+            "marked_at=excluded.marked_at",
+            (lesson_id, student_id, seconds, now()),
+        )
+        self.conn.commit()
+
+    def stats(self) -> list[sqlite3.Row]:
+        return list(self.conn.execute(
+            "SELECT s.student_id, s.fio, COUNT(a.lesson_id) AS total, "
+            "SUM(a.status='present') AS present, "
+            "SUM(a.status='absent_respectful') AS respectful, "
+            "SUM(a.status='absent_disrespectful') AS disrespectful, "
+            "AVG(r.seconds) AS avg_sec, COUNT(r.seconds) AS timed "
+            "FROM attendance a JOIN students s ON s.student_id=a.student_id "
+            "LEFT JOIN responses r ON r.lesson_id=a.lesson_id AND r.student_id=a.student_id "
+            "WHERE a.source='self' GROUP BY s.student_id, s.fio"
+        ).fetchall())

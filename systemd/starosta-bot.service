@@ -1,0 +1,17 @@
+[Unit]
+Description=Starosta 658304 attendance bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/starosta-bot
+EnvironmentFile=%h/starosta-bot/.env
+ExecStart=/usr/bin/python3 %h/starosta-bot/bot.py
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=default.target

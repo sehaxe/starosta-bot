@@ -1,0 +1,1287 @@
+#!/usr/bin/env python3
+"""Telegram-бот старосты группы 658304.
+
+Регистрация по ФИО, подгруппа, ежедневная перекличка, локальные
+уважительные/неуважительные пропуски и выгрузка пропусков в ИИС.
+
+Только stdlib.  Секреты — в .env (chmod 600), не в репозитории.
+"""
+
+from __future__ import annotations
+
+import difflib
+import json
+import logging
+import os
+import re
+import secrets
+import sys
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+from db import Db, normalize_fio
+from iis import IisAuthError, IisClient, IisError
+
+ROOT = Path(__file__).resolve().parent
+ENV_FILE = ROOT / ".env"
+LOG = logging.getLogger("starosta")
+
+
+def load_env(path: Path) -> None:
+    if not path.exists():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        os.environ.setdefault(key, value)
+
+
+@dataclass(frozen=True)
+class Config:
+    token: str
+    group_chat_id: int
+    group_thread_id: int
+    owner_id: int
+    headman_fio: str
+    group_name: str
+    iis_login: str
+    iis_password: str
+    iis_write: bool
+    daily_hour: int
+    daily_minute: int
+    remind_hour: int
+    timezone: str
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        def env(name: str, default: str = "") -> str:
+            return os.environ.get(name, default)
+
+        return cls(
+            token=env("BOT_TOKEN"),
+            group_chat_id=int(env("GROUP_CHAT_ID", "0") or 0),
+            group_thread_id=int(env("GROUP_THREAD_ID", "0") or 0),
+            owner_id=int(env("OWNER_TELEGRAM_ID", "0") or 0),
+            headman_fio=env("HEADMAN_FIO", "Дерновский Арсений Павлович"),
+            group_name=env("GROUP_NAME", "658304"),
+            iis_login=env("IIS_LOGIN"),
+            iis_password=env("IIS_PASSWORD"),
+            iis_write=env("IIS_WRITE", "0").strip() in {"1", "true", "yes"},
+            daily_hour=int(env("DAILY_HOUR", "8") or 8),
+            daily_minute=int(env("DAILY_MINUTE", "0") or 0),
+            remind_hour=int(env("REMIND_HOUR", "18") or 18),
+            timezone=env("TZ", "Europe/Minsk"),
+        )
+
+
+class Tg:
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.base = f"https://api.telegram.org/bot{token}/"
+
+    def call(self, method: str, **params):
+        data = json.dumps(params, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(
+            self.base + method,
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=35) as res:
+                payload = json.loads(res.read().decode("utf-8", "replace"))
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")
+            raise RuntimeError(f"Telegram HTTP {exc.code}: {body[:300]}") from exc
+        if not payload.get("ok"):
+            raise RuntimeError(f"Telegram: {payload.get('description', payload)}")
+        return payload.get("result")
+
+    def get_updates(self, offset: int):
+        return self.call(
+            "getUpdates",
+            offset=offset,
+            timeout=20,
+            allowed_updates=["message", "callback_query", "my_chat_member"],
+        )
+
+    def send(self, chat_id: int, text: str, reply_markup: dict | None = None,
+             thread_id: int = 0):
+        params = {"chat_id": chat_id, "text": text[:4000]}
+        if reply_markup:
+            params["reply_markup"] = reply_markup
+        if thread_id:
+            params["message_thread_id"] = thread_id
+        return self.call("sendMessage", **params)
+
+    def answer(self, callback_id: str, text: str = "", alert: bool = False) -> None:
+        self.call("answerCallbackQuery", callback_query_id=callback_id,
+                  text=text[:200], show_alert=alert)
+
+
+def keyboard(rows: list[list[tuple[str, str]]]) -> dict:
+    return {"inline_keyboard": [[
+        {"text": label, "callback_data": data} for label, data in row
+    ] for row in rows]}
+
+
+def short(fio: str) -> str:
+    parts = fio.split()
+    if len(parts) >= 3:
+        return f"{parts[0]} {parts[1][0]}.{parts[2][0]}."
+    return fio
+
+
+def parse_day(value: str) -> str | None:
+    value = value.strip()
+    for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
+        try:
+            return datetime.strptime(value, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return None
+
+
+def today_iso(tz: str) -> str:
+    return datetime.now(ZoneInfo(tz)).date().isoformat()
+
+
+class Bot:
+    def __init__(self, cfg: Config, db: Db) -> None:
+        self.cfg = cfg
+        self.db = db
+        self.tg = Tg(cfg.token)
+        self.username = ""
+        self.offset = 0
+        self.tz = ZoneInfo(cfg.timezone)
+
+    # ---- login / registration --------------------------------------------
+    def student(self, tg_id: int):
+        return self.db.student_by_telegram(tg_id)
+
+    def is_owner(self, tg_id: int) -> bool:
+        if self.cfg.owner_id and tg_id == self.cfg.owner_id:
+            return True
+        st = self.student(tg_id)
+        return bool(st and st["role"] == "starosta")
+
+    def reg_code_state(self) -> tuple[str, datetime | None]:
+        code = self.db.setting("reg_code")
+        raw = self.db.setting("reg_code_until")
+        until = None
+        if raw:
+            try:
+                until = datetime.fromisoformat(raw)
+            except ValueError:
+                until = None
+        return code, until
+
+    def registration_open(self) -> bool:
+        code, until = self.reg_code_state()
+        return bool(code and until and datetime.now(self.tz) <= until)
+
+    def make_reg_code(self) -> tuple[str, datetime]:
+        code = "".join(secrets.choice("ABCDEFGHJKLMNPQRSTUVWXYZ23456789") for _ in range(8))
+        until = datetime.now(self.tz) + timedelta(hours=72)
+        self.db.set_setting("reg_code", code)
+        self.db.set_setting("reg_code_until", until.isoformat(timespec="seconds"))
+        return code, until
+
+    def registration_code(self, tg_id: int, arg: str = "") -> None:
+        if not self.require_owner(tg_id):
+            return
+        if arg.strip().lower() in {"off", "стоп", "0"}:
+            self.db.set_setting("reg_code", "")
+            self.db.set_setting("reg_code_until", "")
+            self.tg.send(tg_id, "Регистрация закрыта.")
+            return
+        code, until = self.make_reg_code()
+        self.tg.send(
+            tg_id,
+            f"Код регистрации: {code}\nДействует до {until.strftime('%d.%m.%Y %H:%M')} (72 часа).\n"
+            "Передай его группе. После срока код не работает.",
+        )
+
+    def require_owner(self, tg_id: int) -> bool:
+        if self.is_owner(tg_id):
+            return True
+        self.tg.send(tg_id, "Это команда старосты.")
+        return False
+
+    def start(self, msg: dict) -> None:
+        tg_id = int(msg["from"]["id"])
+        chat_id = int(msg["chat"]["id"])
+        if chat_id != tg_id:
+            self.tg.send(chat_id, f"Напиши мне в личку: @{self.username} и нажми /start.")
+            return
+        self.db.clear_state(tg_id)
+        st = self.student(tg_id)
+        if st:
+            self.tg.send(tg_id, self.card(st) + "\n\n/today — пары, /me — отметиться, /help — помощь.")
+            return
+        if tg_id == self.cfg.owner_id:
+            self.db.set_state(tg_id, "reg_pick")
+            self.send_picker(tg_id, 0)
+            return
+        if not self.registration_open():
+            self.tg.send(tg_id, "Регистрация закрыта. Попроси старосту выдать новый код.")
+            return
+        self.db.set_state(tg_id, "reg_code")
+        code, until = self.reg_code_state()
+        when = until.strftime("%d.%m.%Y %H:%M") if until else "—"
+        self.tg.send(tg_id, f"Введи код регистрации (действует до {when}):")
+
+    def send_picker(self, tg_id: int, page: int = 0) -> None:
+        roster = [r for r in self.db.roster() if not r["telegram_id"]]
+        if not roster:
+            self.tg.send(tg_id, "Свободных студентов в списке нет: все уже зарегистрированы.")
+            return
+        per_page = 10
+        pages = (len(roster) + per_page - 1) // per_page
+        page = max(0, min(page, pages - 1))
+        chunk = roster[page * per_page:(page + 1) * per_page]
+        rows = [[(short(r["fio"]), f"pick:{r['student_id']}")] for r in chunk]
+        nav = []
+        if page > 0:
+            nav.append(("←", f"page:{page - 1}"))
+        nav.append((f"{page + 1}/{pages}", "noop"))
+        if page + 1 < pages:
+            nav.append(("→", f"page:{page + 1}"))
+        rows.append(nav)
+        self.tg.send(
+            tg_id,
+            "Выбери себя из списка группы:",
+            keyboard(rows),
+        )
+
+    def card(self, st) -> str:
+        role = "староста" if st["role"] == "starosta" else "студент"
+        sg = st["subgroup"] if st["subgroup"] else "не указана"
+        return f"{st['fio']}\n{role}, подгруппа: {sg}"
+
+    def reg_fio(self, tg_id: int, text: str) -> None:
+        found = self.db.find_student_by_fio(text)
+        if not found:
+            roster = self.db.roster()
+            candidates = difflib.get_close_matches(
+                normalize_fio(text), [str(r["fio_norm"]) for r in roster], n=3, cutoff=0.55
+            )
+            by_norm = {str(r["fio_norm"]): str(r["fio"]) for r in roster}
+            hint = ""
+            if candidates:
+                hint = "\n\nПохожие:\n" + "\n".join(f"— {by_norm[c]}" for c in candidates)
+            self.tg.send(tg_id, "Не нашёл такое ФИО. Проверь написание и отправь ещё раз." + hint)
+            return
+        if found["telegram_id"] and int(found["telegram_id"]) != tg_id:
+            self.tg.send(tg_id, "Этот студент уже зарегистрирован в боте.")
+            return
+        self.db.set_state(tg_id, "reg_subgroup", {"student_id": int(found["student_id"])})
+        self.tg.send(
+            tg_id,
+            f"Нашёл: {found['fio']}\n\nВыбери подгруппу:",
+            keyboard([[("1", "sub:1"), ("2", "sub:2"), ("не знаю", "sub:0")]]),
+        )
+
+    def reg_subgroup(self, tg_id: int, subgroup: int) -> None:
+        state = self.db.state(tg_id)
+        if not state or state[0] != "reg_subgroup":
+            return
+        sid = int(state[1].get("student_id") or 0)
+        st = self.db.student_by_id(sid)
+        if not st:
+            self.db.clear_state(tg_id)
+            self.tg.send(tg_id, "Не нашёл студента, начни заново: /start")
+            return
+        role = "starosta" if self.is_owner(tg_id) else "student"
+        self.db.register(tg_id, sid, subgroup, role)
+        self.db.clear_state(tg_id)
+        self.tg.send(
+            tg_id,
+            self.card(self.db.student_by_id(sid)) + "\n\n"
+            "/today — пары на сегодня\n/me — отметить себя\n/help — помощь",
+        )
+
+    # ---- IIS sync ---------------------------------------------------------
+    def iis(self) -> IisClient:
+        if not self.cfg.iis_login or not self.cfg.iis_password:
+            raise IisError("В .env нет IIS_LOGIN/IIS_PASSWORD")
+        client = IisClient(self.cfg.iis_login, self.cfg.iis_password)
+        client.login()
+        return client
+
+    def apply_subgroups(self, tg_id: int | None = None) -> None:
+        path = ROOT / "data" / "subgroups.json"
+        if not path.exists():
+            if tg_id:
+                self.tg.send(tg_id, "Файл data/subgroups.json не найден.")
+            return
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            mapping = {int(k): list(v) for k, v in raw.items()}
+        except (ValueError, TypeError, json.JSONDecodeError) as exc:
+            LOG.warning("subgroups.json: %s", exc)
+            return
+        matched, missing = self.db.set_subgroups(mapping)
+        LOG.info("subgroups applied: %s, missing: %s", matched, missing)
+        if tg_id:
+            text = f"Подгруппы: {matched} студентов."
+            if missing:
+                text += "\nНе нашёл: " + ", ".join(missing)
+            self.tg.send(tg_id, text)
+
+    def sync(self, tg_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        self.tg.send(tg_id, "Синхронизирую ИИС: студенты, предметы, занятия…")
+        try:
+            client = self.iis()
+            students = client.headman_students()
+            roster_count = self.db.sync_roster(students)
+            self.apply_subgroups()
+            subjects = client.headman_subjects()
+            lesson_count = 0
+            mark_count = 0
+            for subject, items in subjects.items():
+                for item in items or []:
+                    tid = int(item.get("id") or 0)
+                    if not tid:
+                        continue
+                    data = client.headman_data(tid)
+                    lesson_ids: list[int] = []
+                    for les in data.get("lessons") or []:
+                        lid = int(les.get("id") or 0)
+                        if not lid:
+                            continue
+                        lesson_ids.append(lid)
+                        self.db.upsert_lesson({
+                            "lesson_id": lid,
+                            "term_hours_id": tid,
+                            "date": str(les.get("date") or ""),
+                            "subject": subject,
+                            "lesson_type": str(item.get("lessonTypeAbbrev") or ""),
+                            "hours": int(les.get("numberOfHours") or 2),
+                            "subgroup": int(les.get("subgroup") or 0),
+                            "topic": str(les.get("topic") or ""),
+                        })
+                        lesson_count += 1
+                    marks = []
+                    for att in data.get("attendance") or []:
+                        sid = int(att.get("studentId") or 0)
+                        records = att.get("lessonRecords") or {}
+                        for lid in lesson_ids:
+                            rec = records.get(str(lid))
+                            if rec:
+                                marks.append({
+                                    "lesson_id": lid,
+                                    "student_id": sid,
+                                    "hours": int(rec.get("missedHours") or 0),
+                                    "respectful": bool(rec.get("respectfulOmission")),
+                                })
+                                mark_count += 1
+                    self.db.replace_iis_omissions(lesson_ids, marks)
+            self.db.set_setting("last_sync", datetime.now(self.tz).isoformat(timespec="seconds"))
+            self.tg.send(
+                tg_id,
+                f"Готово. Студентов: {roster_count}, занятий: {lesson_count}, "
+                f"пропусков в ИИС: {mark_count}.",
+            )
+        except (IisError, IisAuthError) as exc:
+            self.tg.send(tg_id, f"ИИС: {exc}")
+
+    # ---- daily / today ----------------------------------------------------
+    def today_lessons(self):
+        return self.db.lessons_on(today_iso(self.cfg.timezone))
+
+    def today(self, tg_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        lessons = self.today_lessons()
+        if not lessons:
+            self.tg.send(tg_id, "На сегодня занятий в базе нет. Сделай /sync или проверь дату.")
+            return
+        lines = [f"Сегодня {date.today().strftime('%d.%m.%Y')}:"]
+        rows = []
+        for i, les in enumerate(lessons, 1):
+            roster = self.db.roster_for_lesson(les)
+            att = self.db.attendance_for(int(les["lesson_id"]))
+            present = sum(1 for sid in att if att[sid]["status"] == "present")
+            absent = sum(1 for sid in att if str(att[sid]["status"]).startswith("absent_"))
+            unknown = max(0, len(roster) - len(att))
+            sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
+            lines.append(
+                f"{i}. {les['subject']} {les['lesson_type']}{sg} — "
+                f"были {present}, нет {absent}, не отм. {unknown}"
+            )
+            rows.append([(f"Открыть {i}", f"open:{les['lesson_id']}")])
+        self.tg.send(tg_id, "\n".join(lines), keyboard(rows))
+
+    def open_lesson(self, tg_id: int, lesson_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        les = self.db.lesson(lesson_id)
+        if not les:
+            self.tg.send(tg_id, "Занятие не найдено. Сделай /sync.")
+            return
+        roster = self.db.roster_for_lesson(les)
+        att = self.db.attendance_for(lesson_id)
+        groups = {"present": [], "respectful": [], "disrespectful": [], "unknown": []}
+        for st in roster:
+            sid = int(st["student_id"])
+            if sid not in att:
+                groups["unknown"].append(short(st["fio"]))
+            elif att[sid]["status"] == "present":
+                groups["present"].append(short(st["fio"]))
+            elif att[sid]["status"] == "absent_respectful":
+                groups["respectful"].append(short(st["fio"]))
+            else:
+                groups["disrespectful"].append(short(st["fio"]))
+
+        sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
+        lines = [
+            f"{les['subject']} {les['lesson_type']}{sg}, {les['date']} ({les['hours']} ч)",
+            f"Тема: {les['topic'] or '—'}",
+            f"Были ({len(groups['present'])}): {', '.join(groups['present']) or '—'}",
+            f"Нет уваж. ({len(groups['respectful'])}): {', '.join(groups['respectful']) or '—'}",
+            f"Нет неуваж. ({len(groups['disrespectful'])}): {', '.join(groups['disrespectful']) or '—'}",
+            f"Не отметились ({len(groups['unknown'])}): {', '.join(groups['unknown']) or '—'}",
+        ]
+        rows = [
+            [("Всех отсутств. → уваж.", f"bulk:{lesson_id}:absent:r"),
+             ("→ неуваж.", f"bulk:{lesson_id}:absent:n")],
+            [("Вся группа → уваж.", f"bulk:{lesson_id}:all:r"),
+             ("→ неуваж.", f"bulk:{lesson_id}:all:n")],
+            [("Все присутствуют", f"present:{lesson_id}")],
+            [("Все пары: отсутств. → уваж.", "bulkday:absent:r"),
+             ("→ неуваж.", "bulkday:absent:n")],
+            [("Перекличка в группу", f"call:{lesson_id}")],
+            [("Выставить в ИИС", f"write:{lesson_id}"), ("Обновить", f"open:{lesson_id}")],
+        ]
+        self.tg.send(tg_id, "\n".join(lines), keyboard(rows))
+
+    # ---- student self-marking ---------------------------------------------
+    def self_mark(self, tg_id: int, lesson_id: int, status: str) -> tuple[bool, str]:
+        st = self.student(tg_id)
+        if not st:
+            return False, "Сначала регистрация: /start"
+        les = self.db.lesson(lesson_id)
+        if not les:
+            return False, "Занятие не найдено"
+        if les["date"] != today_iso(self.cfg.timezone):
+            return False, "Это не сегодняшнее занятие"
+        roster_ids = {int(x["student_id"]) for x in self.db.roster_for_lesson(les)}
+        if int(st["student_id"]) not in roster_ids:
+            return False, "Ты не в списке этой подгруппы"
+        old = self.db.attendance_for(lesson_id).get(int(st["student_id"]))
+        if old and not self.is_owner(tg_id):
+            if old["source"] == "starosta":
+                return False, "Староста уже отметил тебя — напиши ему, если ошибка"
+            try:
+                changed = datetime.fromisoformat(str(old["updated_at"]))
+                if (datetime.now().astimezone() - changed).total_seconds() > 300:
+                    return False, "Прошло больше 5 минут — напиши старосте, чтобы исправил"
+            except ValueError:
+                pass
+        if status == "absent_disrespectful" and self.db.active_spravka(int(st["student_id"]), les["date"]):
+            self.db.set_attendance(lesson_id, int(st["student_id"]), "absent_respectful", "self")
+            self.db.note_response(lesson_id, int(st["student_id"]))
+            return True, "У тебя активная справка — поставил уважительный пропуск"
+        self.db.set_attendance(lesson_id, int(st["student_id"]), status, "self")
+        self.db.note_response(lesson_id, int(st["student_id"]))
+        return True, {
+            "present": "Записал: ты на паре",
+            "absent_respectful": "Записал: нет, уважительная",
+            "absent_disrespectful": "Записал: нет, неуважительная",
+        }[status]
+
+    def self_mark_all(self, tg_id: int, day: str, status: str) -> None:
+        st = self.student(tg_id)
+        if not st:
+            self.tg.send(tg_id, "Сначала регистрация: /start")
+            return
+        if day != today_iso(self.cfg.timezone):
+            self.tg.send(tg_id, "Можно отмечаться только на сегодняшние пары.")
+            return
+        lessons = self.lessons_for_student(st, day)
+        if not lessons:
+            self.tg.send(tg_id, "На сегодня занятий нет.")
+            return
+        marked = 0
+        skipped = 0
+        errors = []
+        for les in lessons:
+            att = self.db.attendance_for(int(les["lesson_id"]))
+            if int(st["student_id"]) in att:
+                skipped += 1
+                continue
+            ok, msg = self.self_mark(tg_id, int(les["lesson_id"]), status)
+            if ok:
+                marked += 1
+            else:
+                errors.append(f"{les['subject']} {les['lesson_type']}: {msg}")
+        parts = [f"Отметил на {marked} парах."]
+        if skipped:
+            parts.append(f"Уже было отмечено: {skipped}.")
+        if errors:
+            parts.append("Не вышло:\n" + "\n".join(errors[:5]))
+        self.tg.send(tg_id, "\n".join(parts))
+
+    def me(self, tg_id: int, day: str | None = None, detail: bool = False) -> None:
+        st = self.student(tg_id)
+        if not st:
+            self.tg.send(tg_id, "Сначала регистрация: /start")
+            return
+        day = day or today_iso(self.cfg.timezone)
+        if day != today_iso(self.cfg.timezone):
+            self.tg.send(tg_id, "Можно отмечаться только на сегодняшние пары.")
+            return
+        lessons = self.lessons_for_student(st, day)
+        if not lessons:
+            self.tg.send(tg_id, "На сегодня занятий нет.")
+            return
+        if not detail:
+            text, rows = self.schedule_text(st, lessons, f"Пары на {day}:")
+            self.tg.send(
+                tg_id,
+                text + "\n\nОбычно ты на всех. Если был только на части — «Подробнее».",
+                keyboard(rows),
+            )
+            return
+        for les in lessons:
+            sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
+            self.tg.send(
+                tg_id,
+                f"{les['subject']} {les['lesson_type']}{sg}, {les['date']} ({les['hours']} ч)",
+                keyboard([[
+                    ("Я на паре", f"att:{les['lesson_id']}:p"),
+                    ("Нет: уваж.", f"att:{les['lesson_id']}:r"),
+                    ("Нет: неуваж.", f"att:{les['lesson_id']}:n"),
+                ]]),
+            )
+
+    # ---- group call / daily ----------------------------------------------
+    def call(self, tg_id: int, lesson_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        les = self.db.lesson(lesson_id)
+        if not les:
+            self.tg.send(tg_id, "Занятие не найдено. Сделай /sync.")
+            return
+        if not self.cfg.group_chat_id:
+            self.tg.send(tg_id, "В .env не задан GROUP_CHAT_ID.")
+            return
+        self.post_call(les)
+        self.tg.send(tg_id, "Перекличка отправлена в группу.")
+
+    def post_call(self, les) -> None:
+        text = (
+            f"Перекличка: {les['subject']} {les['lesson_type']}, {les['date']} "
+            f"({les['hours']} ч).\nОтметься сам:"
+        )
+        self.tg.send(
+            self.cfg.group_chat_id,
+            text,
+            keyboard([[
+                ("Я на паре", f"att:{les['lesson_id']}:p"),
+                ("Нет: уваж.", f"att:{les['lesson_id']}:r"),
+                ("Нет: неуваж.", f"att:{les['lesson_id']}:n"),
+            ]]),
+            self.cfg.group_thread_id,
+        )
+
+    def lessons_for_student(self, st, day: str):
+        return [
+            les for les in self.db.lessons_on(day)
+            if int(st["student_id"]) in {int(x["student_id"]) for x in self.db.roster_for_lesson(les)}
+        ]
+
+    def schedule_text(self, st, lessons, header: str, compact: bool = True) -> tuple[str, list]:
+        lines = [header]
+        rows = []
+        for i, les in enumerate(lessons, 1):
+            sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
+            lines.append(f"{i}. {les['subject']} {les['lesson_type']}{sg} ({les['hours']} ч)")
+            if not compact:
+                rows.append([
+                    ("Я на паре", f"att:{les['lesson_id']}:p"),
+                    ("Нет: уваж.", f"att:{les['lesson_id']}:r"),
+                    ("Нет: неуваж.", f"att:{les['lesson_id']}:n"),
+                ])
+        if compact and lessons:
+            day = str(lessons[0]["date"])
+            rows = [
+                [("✅ Я на всех парах", f"all:{day}:p")],
+                [("❌ Нет: уваж.", f"all:{day}:r"), ("❌ Нет: неуваж.", f"all:{day}:n")],
+                [("Подробнее по парам", f"detail:{day}")],
+            ]
+        return "\n".join(lines), rows
+
+    def maybe_daily(self) -> None:
+        now = datetime.now(self.tz)
+        key = f"{now.date().isoformat()} {self.cfg.daily_hour:02d}:{self.cfg.daily_minute:02d}"
+        if now.strftime("%H:%M") < f"{self.cfg.daily_hour:02d}:{self.cfg.daily_minute:02d}":
+            return
+        if self.db.setting("last_daily") == key:
+            return
+        lessons = self.db.lessons_on(now.date().isoformat())
+        if not lessons:
+            return
+        if self.cfg.group_chat_id:
+            header = f"{now.strftime('%d.%m.%Y')} — пары группы {self.cfg.group_name}:"
+            text, rows = self.schedule_text(None, lessons, header)
+            try:
+                self.tg.send(self.cfg.group_chat_id, text, keyboard(rows), self.cfg.group_thread_id)
+                for les in lessons:
+                    for st in self.db.roster_for_lesson(les):
+                        self.db.note_prompt(int(les["lesson_id"]), int(st["student_id"]))
+            except RuntimeError as exc:
+                LOG.warning("daily group send failed: %s", exc)
+                return
+        else:
+            sent = 0
+            for st in self.db.roster():
+                if not st["telegram_id"]:
+                    continue
+                own = self.lessons_for_student(st, now.date().isoformat())
+                if not own:
+                    continue
+                text, rows = self.schedule_text(
+                    st, own,
+                    f"Доброе утро. Пары на {now.strftime('%d.%m.%Y')}:",
+                )
+                try:
+                    self.tg.send(int(st["telegram_id"]), text, keyboard(rows))
+                    for les in own:
+                        self.db.note_prompt(int(les["lesson_id"]), int(st["student_id"]))
+                    sent += 1
+                except RuntimeError as exc:
+                    LOG.warning("daily dm %s: %s", st["student_id"], exc)
+            if not sent:
+                return
+        self.db.set_setting("last_daily", key)
+
+    def maybe_remind(self) -> None:
+        now = datetime.now(self.tz)
+        key = f"{now.date().isoformat()} {self.cfg.remind_hour:02d}"
+        if now.hour < self.cfg.remind_hour:
+            return
+        if self.db.setting("last_remind") == key:
+            return
+        sent = 0
+        day = now.date().isoformat()
+        for st in self.db.roster():
+            if not st["telegram_id"]:
+                continue
+            lessons = self.lessons_for_student(st, day)
+            att = {int(l["lesson_id"]): self.db.attendance_for(int(l["lesson_id"])) for l in lessons}
+            unmarked = [l for l in lessons if int(st["student_id"]) not in att[int(l["lesson_id"])]]
+            if not unmarked:
+                continue
+            text, rows = self.schedule_text(
+                st, unmarked,
+                f"Эй, ты не сказал, был ли ты на парах {now.strftime('%d.%m')}. Отметься:",
+            )
+            try:
+                self.tg.send(int(st["telegram_id"]), text, keyboard(rows))
+                for les in unmarked:
+                    self.db.note_prompt(int(les["lesson_id"]), int(st["student_id"]))
+                sent += 1
+            except RuntimeError as exc:
+                LOG.warning("remind dm %s: %s", st["student_id"], exc)
+        if sent:
+            self.db.set_setting("last_remind", key)
+
+    # ---- bulk attendance --------------------------------------------------
+    def bulk(self, tg_id: int, lesson_id: int, scope: str, status: str) -> None:
+        if not self.require_owner(tg_id):
+            return
+        les = self.db.lesson(lesson_id)
+        if not les:
+            self.tg.send(tg_id, "Занятие не найдено.")
+            return
+        roster = self.db.roster_for_lesson(les)
+        att = self.db.attendance_for(lesson_id)
+        if scope == "absent":
+            ids = [int(st["student_id"]) for st in roster
+                   if int(st["student_id"]) in att and str(att[int(st["student_id"])]["status"]).startswith("absent_")]
+            what = "отсутствующих"
+        else:
+            ids = [int(st["student_id"]) for st in roster]
+            what = "всю группу"
+        if not ids:
+            self.tg.send(tg_id, f"Нет {what} для этой пары.")
+            return
+        label = "absent_respectful" if status == "r" else "absent_disrespectful"
+        self.db.set_absent(lesson_id, ids, label, "starosta")
+        self.db.audit(tg_id, "bulk", {"lesson": lesson_id, "scope": scope, "status": label, "n": len(ids)})
+        self.tg.send(tg_id, f"Поставил {len(ids)} чел. ({what}): {'уваж.' if status == 'r' else 'неуваж.'}")
+        self.open_lesson(tg_id, lesson_id)
+
+    def bulk_day(self, tg_id: int, status: str) -> None:
+        if not self.require_owner(tg_id):
+            return
+        lessons = self.today_lessons()
+        total = 0
+        for les in lessons:
+            att = self.db.attendance_for(int(les["lesson_id"]))
+            ids = [sid for sid, rec in att.items() if str(rec["status"]).startswith("absent_")]
+            if ids:
+                label = "absent_respectful" if status == "r" else "absent_disrespectful"
+                self.db.set_absent(int(les["lesson_id"]), ids, label, "starosta")
+                total += len(ids)
+        self.db.audit(tg_id, "bulk_day", {"status": status, "n": total})
+        self.tg.send(tg_id, f"Все сегодняшние пары: обновлено {total} отметок.")
+        self.today(tg_id)
+
+    def present(self, tg_id: int, lesson_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        les = self.db.lesson(lesson_id)
+        if not les:
+            self.tg.send(tg_id, "Занятие не найдено.")
+            return
+        ids = [int(st["student_id"]) for st in self.db.roster_for_lesson(les)]
+        self.db.set_all_present(lesson_id, ids, "starosta")
+        self.db.audit(tg_id, "all_present", {"lesson": lesson_id, "n": len(ids)})
+        self.tg.send(tg_id, f"Отметил присутствующими: {len(ids)} чел.")
+        self.open_lesson(tg_id, lesson_id)
+
+    # ---- IIS write --------------------------------------------------------
+    def write_preview(self, tg_id: int, lesson_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        les = self.db.lesson(lesson_id)
+        if not les:
+            self.tg.send(tg_id, "Занятие не найдено.")
+            return
+        entries, skipped = self.write_entries(les)
+        lines = [f"{les['subject']} {les['lesson_type']}, {les['date']}, {les['hours']} ч"]
+        if entries:
+            lines.append("Будет выставлено:")
+            for sid, sid_name, _ in entries:
+                lines.append(f"— {sid_name} ({les['hours']} ч)")
+        else:
+            lines.append("Выставлять нечего: нет отсутствующих.")
+        if skipped:
+            lines.append("Уже стоит пропуск в ИИС (пропущу): " + ", ".join(skipped))
+        if not self.cfg.iis_write:
+            lines.append("\nРежим IIS_WRITE=0: запись не отправится.")
+        rows = []
+        if entries and self.cfg.iis_write:
+            rows.append([("Подтвердить запись", f"confirm_write:{lesson_id}")])
+        rows.append([("Назад", f"open:{lesson_id}")])
+        self.tg.send(tg_id, "\n".join(lines), keyboard(rows))
+
+    def write_entries(self, les):
+        roster = {int(st["student_id"]): st for st in self.db.roster_for_lesson(les)}
+        att = self.db.attendance_for(int(les["lesson_id"]))
+        entries = []
+        skipped = []
+        for sid, rec in att.items():
+            if not str(rec["status"]).startswith("absent_"):
+                continue
+            st = roster.get(sid)
+            name = str(st["fio"]) if st else str(sid)
+            if self.db.already_omitted(int(les["lesson_id"]), sid):
+                skipped.append(short(name))
+                continue
+            entries.append((sid, name, int(les["hours"])))
+        return entries, skipped
+
+    def confirm_write(self, tg_id: int, lesson_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        if not self.cfg.iis_write:
+            self.tg.send(tg_id, "IIS_WRITE=0 — запись выключена.")
+            return
+        les = self.db.lesson(lesson_id)
+        if not les:
+            self.tg.send(tg_id, "Занятие не найдено.")
+            return
+        entries, skipped = self.write_entries(les)
+        if not entries:
+            self.tg.send(tg_id, "Нечего выставлять.")
+            return
+        self.tg.send(tg_id, f"Выставляю в ИИС: {len(entries)} пропуск(ов)…")
+        try:
+            client = self.iis()
+            data = client.headman_data(int(les["term_hours_id"]))
+            existing = set()
+            for att in data.get("attendance") or []:
+                sid = int(att.get("studentId") or 0)
+                rec = (att.get("lessonRecords") or {}).get(str(lesson_id))
+                if rec:
+                    existing.add(sid)
+            send_entries = []
+            skipped_iis = []
+            for sid, name, hours in entries:
+                if sid in existing:
+                    skipped_iis.append(short(name))
+                else:
+                    send_entries.append({"student": sid, "hours": hours})
+            if not send_entries:
+                self.tg.send(tg_id, "В ИИС уже стоят все эти пропуски. Ничего не отправлено.")
+                return
+            client.create_omissions(lesson_id, send_entries)
+            self.db.add_iis_omissions([{
+                "lesson_id": lesson_id,
+                "student_id": e["student"],
+                "hours": e["hours"],
+                "respectful": False,
+            } for e in send_entries])
+            self.db.audit(tg_id, "iis_write", {
+                "lesson": lesson_id,
+                "students": [e["student"] for e in send_entries],
+                "hours": int(les["hours"]),
+                "skipped": skipped_iis,
+            })
+            msg = f"Отправлено в ИИС: {len(send_entries)} пропуск(ов)."
+            if skipped_iis:
+                msg += "\nУже стояли: " + ", ".join(skipped_iis)
+            self.tg.send(tg_id, msg)
+        except (IisError, IisAuthError) as exc:
+            self.tg.send(tg_id, f"ИИС: {exc}")
+
+    # ---- spravki ----------------------------------------------------------
+    def spravka_cmd(self, tg_id: int, text: str) -> None:
+        st = self.student(tg_id)
+        if not self.is_owner(tg_id):
+            if st:
+                rows = self.db.spravki(int(st["student_id"]))
+                if not rows:
+                    self.tg.send(tg_id, "Справок нет.")
+                    return
+                self.tg.send(tg_id, "\n".join(
+                    f"{r['date_from']} — {r['date_to']}: {r['note'] or 'справка'}"
+                    for r in rows
+                ))
+            return
+        parts = text.split()
+        if len(parts) >= 4:
+            d1, d2 = parse_day(parts[-2]), parse_day(parts[-1])
+            fio = " ".join(parts[1:-2])
+            if d1 and d2 and fio:
+                self.add_spravka(tg_id, fio, d1, d2)
+                return
+        self.db.set_state(tg_id, "spravka_fio")
+        self.tg.send(tg_id, "ФИО студента для справки:")
+
+    def add_spravka(self, tg_id: int, fio: str, date_from: str, date_to: str) -> None:
+        st = self.db.find_student_by_fio(fio)
+        if not st:
+            self.tg.send(tg_id, "Не нашёл такого студента.")
+            return
+        a, b = parse_day(date_from), parse_day(date_to)
+        if not a or not b or a > b:
+            self.tg.send(tg_id, "Даты не понял. Формат: 01.12.2026 10.12.2026")
+            return
+        self.db.add_spravka(int(st["student_id"]), a, b, "")
+        self.db.audit(tg_id, "spravka", {"student": int(st["student_id"]), "from": a, "to": b})
+        self.tg.send(tg_id, f"Справка: {st['fio']} с {a} по {b}. Пропуски в этом периоде будут уважительными.")
+
+    def spravka_list(self, tg_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        rows = self.db.spravki()
+        if not rows:
+            self.tg.send(tg_id, "Справок нет.")
+            return
+        self.tg.send(tg_id, "\n".join(
+            f"{r['fio']}: {r['date_from']} — {r['date_to']}" for r in rows
+        ))
+
+    @staticmethod
+    def fmt_sec(value) -> str:
+        if value is None:
+            return "—"
+        sec = int(value)
+        if sec < 60:
+            return f"{sec} с"
+        if sec < 3600:
+            return f"{sec // 60} мин"
+        return f"{sec // 3600} ч {sec % 3600 // 60} мин"
+
+    def stats(self, tg_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        rows = self.db.stats()
+        if not rows:
+            self.tg.send(tg_id, "Статистики пока нет: никто ещё не отмечался сам.")
+            return
+        total = sum(int(r["total"]) for r in rows)
+        present = sum(int(r["present"] or 0) for r in rows)
+        respectful = sum(int(r["respectful"] or 0) for r in rows)
+        disrespect = sum(int(r["disrespectful"] or 0) for r in rows)
+        timed = [r for r in rows if int(r["timed"] or 0) >= 3 and r["avg_sec"] is not None]
+        fastest = sorted(timed, key=lambda r: float(r["avg_sec"]))[:3]
+        slowest = sorted(timed, key=lambda r: float(r["avg_sec"]), reverse=True)[:3]
+        leaders = sorted(rows, key=lambda r: int(r["present"] or 0), reverse=True)[:3]
+        walkers = sorted(rows, key=lambda r: int(r["disrespectful"] or 0), reverse=True)[:3]
+        walkers = [r for r in walkers if int(r["disrespectful"] or 0) > 0]
+        lines = [
+            "📊 Статистика самоотметок",
+            f"Всего: {total} · был {present} · уваж. {respectful} · неуваж. {disrespect}",
+        ]
+        if fastest:
+            lines.append("⚡ Быстрее всех:")
+            lines += [f"— {r['fio']}: {self.fmt_sec(r['avg_sec'])}" for r in fastest]
+        if slowest:
+            lines.append("🐢 Дольше всех:")
+            lines += [f"— {r['fio']}: {self.fmt_sec(r['avg_sec'])}" for r in slowest]
+        if leaders:
+            lines.append("🏆 Лидерборд по парам:")
+            lines += [f"{i}. {r['fio']} — {int(r['present'] or 0)}" for i, r in enumerate(leaders, 1)]
+        if walkers:
+            lines.append("💀 Главные прогульщики (неуваж.):")
+            lines += [f"— {r['fio']}: {int(r['disrespectful'])}" for r in walkers]
+        lines.append(f"\nСегодня не отметились: {self.unmarked_today()} чел.")
+        self.tg.send(tg_id, "\n".join(lines))
+
+    def unmarked_today(self) -> int:
+        day = today_iso(self.cfg.timezone)
+        unmarked: set[int] = set()
+        for les in self.db.lessons_on(day):
+            att = self.db.attendance_for(int(les["lesson_id"]))
+            for st in self.db.roster_for_lesson(les):
+                sid = int(st["student_id"])
+                if sid not in att:
+                    unmarked.add(sid)
+        return len(unmarked)
+
+    def topics(self, tg_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        lessons = self.today_lessons()
+        if not lessons:
+            self.tg.send(tg_id, "На сегодня занятий нет.")
+            return
+        lines = ["Темы на сегодня:"]
+        rows = []
+        for i, les in enumerate(lessons, 1):
+            topic = str(les["topic"] or "—")
+            lines.append(f"{i}. {les['subject']} {les['lesson_type']}: {topic}")
+            rows.append([(f"Изменить {i}", f"topic:{les['lesson_id']}")])
+        self.tg.send(tg_id, "\n".join(lines), keyboard(rows))
+
+    def topic_start(self, tg_id: int, lesson_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        les = self.db.lesson(lesson_id)
+        if not les:
+            self.tg.send(tg_id, "Занятие не найдено.")
+            return
+        self.db.set_state(tg_id, "topic_text", {"lesson_id": lesson_id})
+        self.tg.send(
+            tg_id,
+            f"Тема для {les['subject']} {les['lesson_type']} ({les['date']}):\n"
+            f"Сейчас: {les['topic'] or '—'}\n\nОтправь новый текст темы.",
+        )
+
+    def save_topic(self, tg_id: int, lesson_id: int, text: str) -> None:
+        les = self.db.lesson(lesson_id)
+        if not les:
+            self.tg.send(tg_id, "Занятие не найдено.")
+            return
+        text = text.strip()[:255]
+        if not text:
+            self.tg.send(tg_id, "Пустая тема — отмена.")
+            return
+        self.db.set_topic(lesson_id, text)
+        self.db.audit(tg_id, "topic_local", {"lesson": lesson_id, "topic": text})
+        if self.cfg.iis_write:
+            try:
+                self.iis().set_topic(lesson_id, text)
+                self.db.audit(tg_id, "topic_iis", {"lesson": lesson_id, "topic": text})
+                self.tg.send(tg_id, "Тема сохранена и отправлена в ИИС.")
+            except (IisError, IisAuthError) as exc:
+                self.tg.send(tg_id, f"Локально сохранил, но ИИС: {exc}")
+        else:
+            self.tg.send(tg_id, "Тема сохранена локально (IIS_WRITE=0).")
+
+    def state_text(self, tg_id: int, text: str) -> bool:
+        state = self.db.state(tg_id)
+        if not state:
+            return False
+        name, data = state
+        if name == "reg_code":
+            code, until = self.reg_code_state()
+            if not code or not until or datetime.now(self.tz) > until:
+                self.tg.send(tg_id, "Код истёк. Попроси старосту новый.")
+                self.db.clear_state(tg_id)
+                return True
+            if text.strip().upper() == code.upper():
+                self.db.set_state(tg_id, "reg_pick")
+                self.send_picker(tg_id, 0)
+            else:
+                self.tg.send(tg_id, "Неверный код. Попробуй ещё раз.")
+            return True
+        if name == "topic_text":
+            self.db.clear_state(tg_id)
+            self.save_topic(tg_id, int(data.get("lesson_id") or 0), text)
+            return True
+        if name == "reg_fio":
+            self.reg_fio(tg_id, text)
+            return True
+        if name == "spravka_fio":
+            st = self.db.find_student_by_fio(text)
+            if not st:
+                self.tg.send(tg_id, "Не нашёл. Введи ФИО ещё раз.")
+                return True
+            self.db.set_state(tg_id, "spravka_from", {"student_id": int(st["student_id"])})
+            self.tg.send(tg_id, "С какой даты? ДД.ММ.ГГГГ")
+            return True
+        if name == "spravka_from":
+            d = parse_day(text)
+            if not d:
+                self.tg.send(tg_id, "Дата не поняла. ДД.ММ.ГГГГ")
+                return True
+            data["date_from"] = d
+            self.db.set_state(tg_id, "spravka_to", data)
+            self.tg.send(tg_id, "По какую дату? ДД.ММ.ГГГГ")
+            return True
+        if name == "spravka_to":
+            d = parse_day(text)
+            if not d:
+                self.tg.send(tg_id, "Дата не поняла. ДД.ММ.ГГГГ")
+                return True
+            st = self.db.student_by_id(int(data.get("student_id") or 0))
+            self.db.clear_state(tg_id)
+            if not st:
+                self.tg.send(tg_id, "Студент потерялся, начни /spravka заново.")
+                return True
+            self.add_spravka(tg_id, str(st["fio"]), str(data.get("date_from")), d)
+            return True
+        return False
+
+    # ---- dispatch ---------------------------------------------------------
+    def handle_message(self, msg: dict) -> None:
+        chat = msg.get("chat") or {}
+        chat_id = int(chat.get("id") or 0)
+        tg_id = int((msg.get("from") or {}).get("id") or 0)
+        if not tg_id or not chat_id:
+            return
+        text = (msg.get("text") or "").strip()
+        cmds = {
+            "/start": self.start,
+            "/today": self.today,
+            "/me": self.me,
+            "/sync": self.sync,
+            "/spravki": self.spravka_list,
+            "/help": self.help,
+            "/whoami": self.whoami,
+            "/subgroup": self.subgroup_menu,
+            "/stats": self.stats,
+            "/topics": self.topics,
+        }
+        cmd = text.split()[0].split("@")[0] if text.startswith("/") else ""
+        if cmd in cmds:
+            if chat_id != tg_id:
+                if cmd == "/start":
+                    self.start(msg)
+                else:
+                    self.tg.send(chat_id, f"Команды — в личке: @{self.username}")
+                return
+            if cmd == "/start":
+                self.start(msg)
+            else:
+                cmds[cmd](tg_id)
+            return
+        if text.startswith("/spravka"):
+            self.spravka_cmd(tg_id, text)
+            return
+        if text.startswith("/regcode"):
+            if chat_id != tg_id:
+                self.tg.send(chat_id, f"Команды — в личке: @{self.username}")
+                return
+            self.registration_code(tg_id, text[8:])
+            return
+        if chat_id != tg_id:
+            return
+        if self.state_text(tg_id, text):
+            return
+        self.tg.send(tg_id, "Не понял. /help — список команд.")
+
+    def whoami(self, tg_id: int) -> None:
+        st = self.student(tg_id)
+        if not st:
+            self.tg.send(tg_id, f"telegram_id: {tg_id}\nне зарегистрирован")
+            return
+        self.tg.send(tg_id, f"telegram_id: {tg_id}\n" + self.card(st))
+
+    def subgroup_menu(self, tg_id: int) -> None:
+        if not self.student(tg_id):
+            self.tg.send(tg_id, "Сначала регистрация: /start")
+            return
+        self.tg.send(
+            tg_id, "Выбери подгруппу:",
+            keyboard([[("1", "sg:1"), ("2", "sg:2"), ("не знаю", "sg:0")]]),
+        )
+
+    def set_subgroup(self, tg_id: int, subgroup: int) -> None:
+        st = self.student(tg_id)
+        if not st:
+            self.tg.send(tg_id, "Сначала регистрация: /start")
+            return
+        self.db.set_subgroup(int(st["student_id"]), subgroup)
+        self.db.clear_state(tg_id)
+        self.tg.send(tg_id, self.card(self.db.student_by_telegram(tg_id)))
+
+    def help(self, tg_id: int) -> None:
+        text = (
+            "/start — регистрация\n"
+            "/me — отметить себя на сегодняшних парах\n"
+            "/today — пары и сводка (староста)\n"
+            "/sync — обновить ИИС (староста)\n"
+            "/spravka — добавить/посмотреть справку\n"
+            "/spravki — все справки (староста)\n"
+            "/stats — статистика и лидерборд (староста)\n"
+            "/topics — темы занятий на сегодня (староста)\n"
+            "/regcode — код регистрации на 72 часа (староста)\n"
+            "/subgroup — сменить подгруппу\n"
+            "/whoami — мой id и роль"
+        )
+        self.tg.send(tg_id, text)
+
+    def handle_callback(self, cb: dict) -> None:
+        tg_id = int((cb.get("from") or {}).get("id") or 0)
+        data = str(cb.get("data") or "")
+        cb_id = str(cb.get("id") or "")
+        parts = data.split(":")
+        try:
+            if parts[0] == "noop":
+                self.tg.answer(cb_id, "")
+                return
+            if parts[0] == "page":
+                self.tg.answer(cb_id, "")
+                self.send_picker(tg_id, int(parts[1]))
+                return
+            if parts[0] == "pick":
+                if tg_id != self.cfg.owner_id and not self.registration_open():
+                    self.tg.answer(cb_id, "Регистрация закрыта", True)
+                    return
+                st = self.db.student_by_id(int(parts[1]))
+                if not st or not st["active"]:
+                    self.tg.answer(cb_id, "Студент не найден", True)
+                    return
+                if st["telegram_id"]:
+                    self.tg.answer(cb_id, "Этот студент уже зарегистрирован", True)
+                    return
+                self.tg.answer(cb_id, "Выбран")
+                self.db.set_state(tg_id, "reg_subgroup", {"student_id": int(st["student_id"])})
+                self.tg.send(
+                    tg_id,
+                    f"Ты: {st['fio']}\n\nВыбери подгруппу:",
+                    keyboard([[("1", "sub:1"), ("2", "sub:2"), ("не знаю", "sub:0")]]),
+                )
+                return
+            if parts[0] == "sg":
+                self.tg.answer(cb_id, "Записал")
+                self.set_subgroup(tg_id, int(parts[1]))
+                return
+            if parts[0] == "sub":
+                self.tg.answer(cb_id, "Записал")
+                self.reg_subgroup(tg_id, int(parts[1]))
+                return
+            if parts[0] == "att":
+                ok, msg = self.self_mark(tg_id, int(parts[1]), {
+                    "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
+                }[parts[2]])
+                self.tg.answer(cb_id, msg, not ok)
+                return
+            if parts[0] == "all":
+                self.tg.answer(cb_id, "Записываю")
+                self.self_mark_all(tg_id, parts[1], {
+                    "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
+                }[parts[2]])
+                return
+            if parts[0] == "detail":
+                self.tg.answer(cb_id, "")
+                self.me(tg_id, parts[1], detail=True)
+                return
+            if not self.is_owner(tg_id):
+                self.tg.answer(cb_id, "Только староста", True)
+                return
+            if parts[0] == "open":
+                self.tg.answer(cb_id, "")
+                self.open_lesson(tg_id, int(parts[1]))
+            elif parts[0] == "present":
+                self.tg.answer(cb_id, "")
+                self.present(tg_id, int(parts[1]))
+            elif parts[0] == "bulk":
+                self.tg.answer(cb_id, "")
+                self.bulk(tg_id, int(parts[1]), parts[2], parts[3])
+            elif parts[0] == "bulkday":
+                self.tg.answer(cb_id, "")
+                self.bulk_day(tg_id, parts[2])
+            elif parts[0] == "call":
+                self.tg.answer(cb_id, "")
+                self.call(tg_id, int(parts[1]))
+            elif parts[0] == "write":
+                self.tg.answer(cb_id, "")
+                self.write_preview(tg_id, int(parts[1]))
+            elif parts[0] == "confirm_write":
+                self.tg.answer(cb_id, "")
+                self.confirm_write(tg_id, int(parts[1]))
+            elif parts[0] == "topic":
+                self.tg.answer(cb_id, "")
+                self.topic_start(tg_id, int(parts[1]))
+            else:
+                self.tg.answer(cb_id, "Неизвестная кнопка", True)
+        except (KeyError, IndexError, ValueError):
+            self.tg.answer(cb_id, "Кнопка устарела", True)
+
+    # ---- loop -------------------------------------------------------------
+    def run(self) -> None:
+        me = self.tg.call("getMe")
+        self.username = str((me or {}).get("username") or "")
+        LOG.info("bot @%s started", self.username)
+        self.apply_subgroups()
+        self.maybe_daily()
+        self.maybe_remind()
+        while True:
+            try:
+                updates = self.tg.get_updates(self.offset) or []
+            except RuntimeError as exc:
+                LOG.warning("getUpdates: %s", exc)
+                time.sleep(3)
+                continue
+            for upd in updates:
+                self.offset = max(self.offset, int(upd.get("update_id") or 0) + 1)
+                try:
+                    if "message" in upd:
+                        self.handle_message(upd["message"])
+                    elif "callback_query" in upd:
+                        self.handle_callback(upd["callback_query"])
+                except Exception as exc:  # noqa: BLE001
+                    LOG.exception("update failed: %s", exc)
+            try:
+                self.maybe_daily()
+                self.maybe_remind()
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("daily failed: %s", exc)
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        stream=sys.stdout,
+    )
+    load_env(ENV_FILE)
+    cfg = Config.from_env()
+    if not cfg.token:
+        sys.exit("BOT_TOKEN не задан в .env")
+    db = Db()
+    Bot(cfg, db).run()
+
+
+if __name__ == "__main__":
+    main()
