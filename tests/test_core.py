@@ -3,7 +3,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 
-from bot import Bot, Config, parse_day
+from bot import Bot, Config, is_regular_lesson, parse_day
 from db import Db, normalize_fio
 
 
@@ -61,6 +61,11 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(parse_day("08.12.2026"), "2026-12-08")
         self.assertEqual(parse_day("2026-12-08"), "2026-12-08")
         self.assertIsNone(parse_day("8 декабря"))
+
+    def test_exam_filter(self):
+        self.assertTrue(is_regular_lesson({"subject": "АиЛОЦУ", "lesson_type": "ПЗ"}))
+        self.assertFalse(is_regular_lesson({"subject": "АиЛОЦУ", "lesson_type": "Экзамен"}))
+        self.assertFalse(is_regular_lesson({"subject": "Логика", "lesson_type": "Зачёт"}))
 
     def test_registration_code(self):
         b = Bot(cfg(), self.db)

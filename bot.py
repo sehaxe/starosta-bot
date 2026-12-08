@@ -142,6 +142,15 @@ def keyboard(rows: list[list[tuple[str, str]]]) -> dict:
     ] for row in rows]}
 
 
+def reply_keyboard(rows: list[list[str]], placeholder: str = "Выбери действие") -> dict:
+    return {
+        "keyboard": [[{"text": label} for label in row] for row in rows],
+        "resize_keyboard": True,
+        "is_persistent": True,
+        "input_field_placeholder": placeholder,
+    }
+
+
 def short(fio: str) -> str:
     parts = fio.split()
     if len(parts) >= 3:
@@ -161,6 +170,12 @@ def parse_day(value: str) -> str | None:
 
 def today_iso(tz: str) -> str:
     return datetime.now(ZoneInfo(tz)).date().isoformat()
+
+
+def is_regular_lesson(les) -> bool:
+    """True for ЛК/ПЗ/ЛР; exams and credits are not daily attendance."""
+    text = f"{les['lesson_type']} {les['subject']}".lower().replace("ё", "е")
+    return not any(word in text for word in ("экзам", "зачет", "зач.", "экз."))
 
 
 class Bot:
@@ -234,7 +249,8 @@ class Bot:
         self.db.clear_state(tg_id)
         st = self.student(tg_id)
         if st:
-            self.tg.send(tg_id, self.card(st) + "\n\n/today — пары, /me — отметиться, /help — помощь.")
+            self.tg.send(tg_id, self.card(st))
+            self.main_menu(tg_id)
             return
         if tg_id == self.cfg.owner_id:
             self.db.set_state(tg_id, "reg_pick")
@@ -276,6 +292,39 @@ class Bot:
         sg = st["subgroup"] if st["subgroup"] else "не указана"
         return f"{st['fio']}\n{role}, подгруппа: {sg}"
 
+    def main_menu(self, tg_id: int) -> None:
+        st = self.student(tg_id)
+        if not st:
+            return
+        if st["role"] == "starosta" or self.is_owner(tg_id):
+            rows = [
+                ["📊 Сводка", "🔄 Расписание"],
+                ["📚 Темы", "🏆 Статистика"],
+                ["👥 Группа", "🧾 Справки"],
+                ["📅 Мои пары", "📄 Моя справка"],
+                ["ℹ️ Помощь"],
+            ]
+        else:
+            rows = [
+                ["📅 Мои пары", "✅ Отметиться"],
+                ["📄 Моя справка", "⚙️ Подгруппа"],
+                ["ℹ️ Помощь"],
+            ]
+        self.tg.send(tg_id, "Меню всегда внизу. Команды тоже работают.", reply_keyboard(rows))
+
+    def group_info(self, tg_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        rows = self.db.roster()
+        by: dict[int, list[str]] = {}
+        for st in rows:
+            sg = int(st["subgroup"] or 0)
+            by.setdefault(sg, []).append(short(st["fio"]))
+        lines = [f"Активных: {len(rows)}"]
+        for sg in sorted(by):
+            lines.append(f"Подгруппа {sg or '—'}: {len(by[sg])}")
+        self.tg.send(tg_id, "\n".join(lines))
+
     def reg_fio(self, tg_id: int, text: str) -> None:
         found = self.db.find_student_by_fio(text)
         if not found:
@@ -312,11 +361,8 @@ class Bot:
         role = "starosta" if self.is_owner(tg_id) else "student"
         self.db.register(tg_id, sid, subgroup, role)
         self.db.clear_state(tg_id)
-        self.tg.send(
-            tg_id,
-            self.card(self.db.student_by_id(sid)) + "\n\n"
-            "/today — пары на сегодня\n/me — отметить себя\n/help — помощь",
-        )
+        self.tg.send(tg_id, self.card(self.db.student_by_id(sid)))
+        self.main_menu(tg_id)
 
     # ---- IIS sync ---------------------------------------------------------
     def iis(self) -> IisClient:
@@ -369,8 +415,7 @@ class Bot:
                         lid = int(les.get("id") or 0)
                         if not lid:
                             continue
-                        lesson_ids.append(lid)
-                        self.db.upsert_lesson({
+                        row = {
                             "lesson_id": lid,
                             "term_hours_id": tid,
                             "date": str(les.get("date") or ""),
@@ -379,7 +424,11 @@ class Bot:
                             "hours": int(les.get("numberOfHours") or 2),
                             "subgroup": int(les.get("subgroup") or 0),
                             "topic": str(les.get("topic") or ""),
-                        })
+                        }
+                        if not is_regular_lesson(row):
+                            continue
+                        lesson_ids.append(lid)
+                        self.db.upsert_lesson(row)
                         lesson_count += 1
                     marks = []
                     for att in data.get("attendance") or []:
@@ -407,16 +456,23 @@ class Bot:
 
     # ---- daily / today ----------------------------------------------------
     def today_lessons(self):
-        return self.db.lessons_on(today_iso(self.cfg.timezone))
+        return self.lessons_on_day(today_iso(self.cfg.timezone))
+
+    def lessons_on_day(self, day: str):
+        return [les for les in self.db.lessons_on(day) if is_regular_lesson(les)]
 
     def today(self, tg_id: int) -> None:
         if not self.require_owner(tg_id):
             return
         lessons = self.today_lessons()
         if not lessons:
-            self.tg.send(tg_id, "На сегодня занятий в базе нет. Сделай /sync или проверь дату.")
+            self.tg.send(
+                tg_id,
+                "На сегодня занятий в базе нет. Обнови расписание или проверь дату.",
+                keyboard([[("🔄 Обновить расписание", "sync")]]),
+            )
             return
-        lines = [f"Сегодня {date.today().strftime('%d.%m.%Y')}:"]
+        lines = [f"Сегодня {datetime.now(self.tz).strftime('%d.%m.%Y')}:"]
         rows = []
         for i, les in enumerate(lessons, 1):
             roster = self.db.roster_for_lesson(les)
@@ -430,6 +486,7 @@ class Bot:
                 f"были {present}, нет {absent}, не отм. {unknown}"
             )
             rows.append([(f"Открыть {i}", f"open:{les['lesson_id']}")])
+        rows.append([("🔄 Обновить расписание", "sync")])
         self.tg.send(tg_id, "\n".join(lines), keyboard(rows))
 
     def open_lesson(self, tg_id: int, lesson_id: int) -> None:
@@ -689,7 +746,7 @@ class Bot:
 
     def lessons_for_student(self, st, day: str):
         return [
-            les for les in self.db.lessons_on(day)
+            les for les in self.lessons_on_day(day)
             if int(st["student_id"]) in {int(x["student_id"]) for x in self.db.roster_for_lesson(les)}
         ]
 
@@ -721,7 +778,7 @@ class Bot:
             return
         if self.db.setting("last_daily") == key:
             return
-        lessons = self.db.lessons_on(now.date().isoformat())
+        lessons = self.lessons_on_day(now.date().isoformat())
         if not lessons:
             return
         sent_group = False
@@ -851,7 +908,7 @@ class Bot:
             return
         if self.db.setting("last_end") == key:
             return
-        lessons = self.db.lessons_on(now.date().isoformat())
+        lessons = self.lessons_on_day(now.date().isoformat())
         if not lessons:
             self.db.set_setting("last_end", key)
             return
@@ -1123,7 +1180,7 @@ class Bot:
     def unmarked_today(self) -> int:
         day = today_iso(self.cfg.timezone)
         unmarked: set[int] = set()
-        for les in self.db.lessons_on(day):
+        for les in self.lessons_on_day(day):
             att = self.db.attendance_for(int(les["lesson_id"]))
             for st in self.db.roster_for_lesson(les):
                 sid = int(st["student_id"])
@@ -1144,10 +1201,10 @@ class Bot:
         else:
             day = today_iso(self.cfg.timezone)
         if day:
-            lessons = self.db.lessons_on(day)
+            lessons = self.lessons_on_day(day)
             title = f"Темы на {day}:"
         else:
-            lessons = self.db.lessons_on(today_iso(self.cfg.timezone))
+            lessons = self.lessons_on_day(today_iso(self.cfg.timezone))
             title = f"Темы на {today_iso(self.cfg.timezone)} (сегодня):"
         if not lessons:
             self.tg.send(tg_id, "На эту дату занятий нет.")
@@ -1258,6 +1315,22 @@ class Bot:
         if not tg_id or not chat_id:
             return
         text = (msg.get("text") or "").strip()
+        aliases = {
+            "📅 Мои пары": self.me,
+            "✅ Отметиться": self.me,
+            "📊 Сводка": self.today,
+            "🔄 Расписание": self.sync,
+            "📚 Темы": lambda uid: self.topics(uid, ""),
+            "🏆 Статистика": self.stats,
+            "👥 Группа": self.group_info,
+            "🧾 Справки": self.spravka_list,
+            "📄 Моя справка": lambda uid: self.spravka_cmd(uid, "/spravka"),
+            "⚙️ Подгруппа": self.subgroup_menu,
+            "ℹ️ Помощь": self.help,
+        }
+        if chat_id == tg_id and text in aliases:
+            aliases[text](tg_id)
+            return
         cmds = {
             "/start": self.start,
             "/today": self.today,
@@ -1267,6 +1340,7 @@ class Bot:
             "/help": self.help,
             "/whoami": self.whoami,
             "/subgroup": self.subgroup_menu,
+            "/menu": self.main_menu,
             "/stats": self.stats,
         }
         cmd = text.split()[0].split("@")[0] if text.startswith("/") else ""
@@ -1331,6 +1405,7 @@ class Bot:
     def help(self, tg_id: int) -> None:
         text = (
             "/start — регистрация\n"
+            "/menu — главное меню (кнопки внизу)\n"
             "/me — отметить себя на сегодняшних парах\n"
             "/today — пары и сводка (староста)\n"
             "/sync — обновить ИИС (староста)\n"
@@ -1436,6 +1511,9 @@ class Bot:
             if parts[0] == "open":
                 self.tg.answer(cb_id, "")
                 self.open_lesson(tg_id, int(parts[1]))
+            elif parts[0] == "sync":
+                self.tg.answer(cb_id, "Обновляю")
+                self.sync(tg_id)
             elif parts[0] == "today":
                 self.tg.answer(cb_id, "")
                 self.today(tg_id)
@@ -1470,6 +1548,20 @@ class Bot:
         me = self.tg.call("getMe")
         self.username = str((me or {}).get("username") or "")
         LOG.info("bot @%s started", self.username)
+        try:
+            self.tg.call("setMyCommands", commands=[
+                {"command": "menu", "description": "Главное меню"},
+                {"command": "me", "description": "Отметиться на парах"},
+                {"command": "today", "description": "Сводка (староста)"},
+                {"command": "sync", "description": "Обновить расписание"},
+                {"command": "topics", "description": "Темы занятий"},
+                {"command": "stats", "description": "Статистика"},
+                {"command": "spravka", "description": "Справка"},
+                {"command": "regcode", "description": "Код регистрации"},
+                {"command": "help", "description": "Помощь"},
+            ])
+        except RuntimeError as exc:
+            LOG.warning("setMyCommands: %s", exc)
         self.apply_subgroups()
         self.maybe_daily()
         self.maybe_remind()
