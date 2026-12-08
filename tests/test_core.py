@@ -3,7 +3,7 @@ import unittest
 from datetime import date
 from pathlib import Path
 
-from bot import Config, parse_day
+from bot import Bot, Config, parse_day
 from db import Db, normalize_fio
 
 
@@ -61,6 +61,26 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(parse_day("08.12.2026"), "2026-12-08")
         self.assertEqual(parse_day("2026-12-08"), "2026-12-08")
         self.assertIsNone(parse_day("8 декабря"))
+
+    def test_registration_code(self):
+        b = Bot(cfg(), self.db)
+        self.assertFalse(b.registration_open())
+        code, until = b.make_reg_code()
+        self.assertTrue(b.registration_open())
+        self.assertEqual(len(code), 8)
+        self.db.set_setting("reg_code_until", "2000-01-01T00:00:00+03:00")
+        self.assertFalse(b.registration_open())
+
+    def test_edit_until_iis_push(self):
+        b = Bot(cfg(), self.db)
+        self.db.register(10, 1, 1, "student")
+        self.db.set_attendance(100, 1, "absent_disrespectful", "self")
+        ok, _ = b.self_mark(10, 100, "present")
+        self.assertTrue(ok)
+        self.db.add_iis_omissions([{"lesson_id": 100, "student_id": 1, "hours": 2, "respectful": False}])
+        ok, msg = b.self_mark(10, 100, "present")
+        self.assertFalse(ok)
+        self.assertIn("ИИС", msg)
 
 
 if __name__ == "__main__":
