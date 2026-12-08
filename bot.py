@@ -447,7 +447,7 @@ class Bot:
         friends = self.db.friends(sid)
         incoming = self.db.pending_in(sid)
         outgoing = self.db.pending_out(sid)
-        lines = ["👥 Друзья"]
+        lines = [f"👥 Друзья · {len(friends)}"]
         rows = []
         if incoming:
             lines.append("Заявки:")
@@ -458,12 +458,11 @@ class Bot:
                     ("Отклонить", f"fdec:{other['student_id']}"),
                 ])
         if friends:
-            lines.append("Мои друзья:")
+            lines.append("✅ имя — отметить, 🗑 — удалить.")
             for other in friends:
-                lines.append(f"— {other['fio']}")
                 rows.append([
-                    ("Отметить", f"fmark:{other['student_id']}"),
-                    ("Удалить", f"fdel:{other['student_id']}"),
+                    (f"✅ {other['fio']}", f"fmark:{other['student_id']}"),
+                    ("🗑", f"fdel:{other['student_id']}"),
                 ])
         else:
             lines.append("Пока никого. Добавь друга по фамилии.")
@@ -2233,6 +2232,18 @@ class Bot:
             except Exception as exc:  # noqa: BLE001
                 LOG.exception("update failed: %s", exc)
 
+    def _maintenance_loop(self) -> None:
+        while True:
+            try:
+                self.maybe_daily()
+                self.maybe_remind()
+                self.maybe_nudge()
+                self.maybe_backup()
+                self.maybe_end()
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("maintenance failed: %s", exc)
+            time.sleep(15)
+
     def run(self) -> None:
         me = self.tg.call("getMe")
         self.username = str((me or {}).get("username") or "")
@@ -2255,12 +2266,12 @@ class Bot:
         except RuntimeError as exc:
             LOG.warning("setMyCommands: %s", exc)
         self.apply_subgroups()
+        threading.Thread(
+            target=self._maintenance_loop,
+            name="maintenance",
+            daemon=True,
+        ).start()
         sd_notify("READY=1")
-        self.maybe_daily()
-        self.maybe_remind()
-        self.maybe_nudge()
-        self.maybe_backup()
-        self.maybe_end()
         while True:
             sd_notify("WATCHDOG=1")
             try:
@@ -2273,14 +2284,6 @@ class Bot:
             for upd in updates:
                 self.offset = max(self.offset, int(upd.get("update_id") or 0) + 1)
                 self.update_pool.submit(self._dispatch_update, upd)
-            try:
-                self.maybe_daily()
-                self.maybe_remind()
-                self.maybe_nudge()
-                self.maybe_backup()
-                self.maybe_end()
-            except Exception as exc:  # noqa: BLE001
-                LOG.exception("daily failed: %s", exc)
 
 
 def main() -> None:
