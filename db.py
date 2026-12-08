@@ -103,6 +103,15 @@ CREATE TABLE IF NOT EXISTS responses (
     marked_at  TEXT NOT NULL,
     PRIMARY KEY (lesson_id, student_id)
 );
+
+CREATE TABLE IF NOT EXISTS friendships (
+    requester_id INTEGER NOT NULL,
+    addressee_id INTEGER NOT NULL,
+    status       TEXT NOT NULL CHECK (status IN ('pending', 'accepted')),
+    created_at   TEXT NOT NULL,
+    accepted_at  TEXT,
+    PRIMARY KEY (requester_id, addressee_id)
+);
 """
 
 
@@ -436,5 +445,85 @@ class Db:
             "AVG(r.seconds) AS avg_sec, COUNT(r.seconds) AS timed "
             "FROM attendance a JOIN students s ON s.student_id=a.student_id "
             "LEFT JOIN responses r ON r.lesson_id=a.lesson_id AND r.student_id=a.student_id "
-            "WHERE a.source='self' GROUP BY s.student_id, s.fio"
+            "WHERE a.source LIKE 'self%' GROUP BY s.student_id, s.fio"
         ).fetchall())
+
+    def source_stats(self) -> list[sqlite3.Row]:
+        return list(self.conn.execute(
+            "SELECT source, COUNT(*) AS marks, COUNT(DISTINCT student_id) AS people "
+            "FROM attendance GROUP BY source ORDER BY marks DESC"
+        ).fetchall())
+
+    # ---- friendships -----------------------------------------------------
+    def friend_status(self, a: int, b: int) -> str | None:
+        row = self.conn.execute(
+            "SELECT status FROM friendships WHERE "
+            "(requester_id=? AND addressee_id=?) OR (requester_id=? AND addressee_id=?)",
+            (a, b, b, a),
+        ).fetchone()
+        return str(row["status"]) if row else None
+
+    def friend_request(self, a: int, b: int) -> str:
+        if a == b:
+            return "self"
+        status = self.friend_status(a, b)
+        if status == "accepted":
+            return "already"
+        if status == "pending":
+            return "pending"
+        self.conn.execute(
+            "INSERT INTO friendships(requester_id,addressee_id,status,created_at) "
+            "VALUES(?,?, 'pending', ?)", (a, b, now()),
+        )
+        self.conn.commit()
+        return "sent"
+
+    def friend_accept(self, requester: int, addressee: int) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM friendships WHERE requester_id=? AND addressee_id=? AND status='pending'",
+            (requester, addressee),
+        ).fetchone()
+        if not row:
+            return False
+        self.conn.execute(
+            "UPDATE friendships SET status='accepted', accepted_at=? "
+            "WHERE requester_id=? AND addressee_id=?",
+            (now(), requester, addressee),
+        )
+        self.conn.commit()
+        return True
+
+    def friend_decline(self, requester: int, addressee: int) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM friendships WHERE requester_id=? AND addressee_id=? AND status='pending'",
+            (requester, addressee),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
+    def friends(self, student_id: int) -> list[sqlite3.Row]:
+        return list(self.conn.execute(
+            "SELECT s.* FROM friendships f "
+            "JOIN students s ON s.student_id=CASE WHEN f.requester_id=? "
+            "THEN f.addressee_id ELSE f.requester_id END "
+            "WHERE f.status='accepted' AND (f.requester_id=? OR f.addressee_id=?) "
+            "ORDER BY s.fio",
+            (student_id, student_id, student_id),
+        ).fetchall())
+
+    def pending_in(self, student_id: int) -> list[sqlite3.Row]:
+        return list(self.conn.execute(
+            "SELECT s.* FROM friendships f JOIN students s ON s.student_id=f.requester_id "
+            "WHERE f.addressee_id=? AND f.status='pending' ORDER BY f.created_at",
+            (student_id,),
+        ).fetchall())
+
+    def pending_out(self, student_id: int) -> list[sqlite3.Row]:
+        return list(self.conn.execute(
+            "SELECT s.* FROM friendships f JOIN students s ON s.student_id=f.addressee_id "
+            "WHERE f.requester_id=? AND f.status='pending' ORDER BY f.created_at",
+            (student_id,),
+        ).fetchall())
+
+    def are_friends(self, a: int, b: int) -> bool:
+        return self.friend_status(a, b) == "accepted"

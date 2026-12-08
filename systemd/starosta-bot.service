@@ -5,7 +5,10 @@ Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
-Type=simple
+Type=notify
+NotifyAccess=main
+WatchdogSec=180
+TimeoutStartSec=60
 WorkingDirectory=%h/starosta-bot
 EnvironmentFile=%h/starosta-bot/.env
 ExecStart=/usr/bin/python3 %h/starosta-bot/bot.py

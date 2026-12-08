@@ -14,10 +14,12 @@
 
 - Default path = fewest taps: all present / all absent, then "Подробнее" for the exception.
 - A student may correct their own mark until the starosta pushes it to IIS. After push only the starosta can change it.
+- Friend marking is allowed only for accepted mutual friendships; source is `friend:<telegram_id>` and the target gets a DM notice.
 - Existing starosta marks cannot be overwritten by a student.
 - A student must be in the lesson roster (subgroup) to mark themselves.
 - The daily message is 08:00 Europe/Minsk; reminder 18:00; one per day.
 - No mass tagging, no public shaming: statistics are visible to the starosta.
+- IIS sync and push run in a small background pool; polling must stay responsive. systemd watchdog is 180 s.
 
 ## Verification
 

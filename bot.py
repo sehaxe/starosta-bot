@@ -10,15 +10,19 @@
 from __future__ import annotations
 
 import difflib
+import faulthandler
 import json
 import logging
 import os
 import re
 import secrets
+import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -98,18 +102,33 @@ class Tg:
 
     def call(self, method: str, **params):
         data = json.dumps(params, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            self.base + method,
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(req, timeout=35) as res:
-                payload = json.loads(res.read().decode("utf-8", "replace"))
-        except urllib.error.HTTPError as exc:
-            body = exc.read().decode("utf-8", "replace")
-            raise RuntimeError(f"Telegram HTTP {exc.code}: {body[:300]}") from exc
+        last_error: Exception | None = None
+        for attempt in range(4):
+            req = urllib.request.Request(
+                self.base + method,
+                data=data,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=35) as res:
+                    payload = json.loads(res.read().decode("utf-8", "replace"))
+                break
+            except urllib.error.HTTPError as exc:
+                body = exc.read().decode("utf-8", "replace")
+                last_error = RuntimeError(f"Telegram HTTP {exc.code}: {body[:300]}")
+                if exc.code == 429 or 500 <= exc.code < 600:
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
+                raise last_error from exc
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_error = exc
+                if attempt < 3:
+                    time.sleep(min(2 ** attempt, 8))
+                    continue
+                raise RuntimeError(f"Telegram network: {exc}") from exc
+        else:
+            raise RuntimeError(f"Telegram: {last_error}")
         if not payload.get("ok"):
             raise RuntimeError(f"Telegram: {payload.get('description', payload)}")
         return payload.get("result")
@@ -158,6 +177,22 @@ def short(fio: str) -> str:
     return fio
 
 
+def sd_notify(state: str) -> None:
+    """Minimal sd_notify without systemd-python (READY=1 / WATCHDOG=1)."""
+    address = os.environ.get("NOTIFY_SOCKET")
+    if not address:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    try:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        sock.connect(address)
+        sock.sendall(state.encode("utf-8"))
+        sock.close()
+    except OSError:
+        pass
+
+
 def parse_day(value: str) -> str | None:
     value = value.strip()
     for fmt in ("%d.%m.%Y", "%Y-%m-%d", "%d.%m.%y"):
@@ -170,6 +205,18 @@ def parse_day(value: str) -> str | None:
 
 def today_iso(tz: str) -> str:
     return datetime.now(ZoneInfo(tz)).date().isoformat()
+
+
+def pretty_day(value: str) -> str:
+    try:
+        d = datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return value
+    months = ("января", "февраля", "марта", "апреля", "мая", "июня",
+              "июля", "августа", "сентября", "октября", "ноября", "декабря")
+    weekdays = ("понедельник", "вторник", "среда", "четверг",
+                "пятница", "суббота", "воскресенье")
+    return f"{d.day} {months[d.month - 1]} {d.year}, {weekdays[d.weekday()]}"
 
 
 def is_regular_lesson(les) -> bool:
@@ -186,6 +233,9 @@ class Bot:
         self.username = ""
         self.offset = 0
         self.tz = ZoneInfo(cfg.timezone)
+        self.pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="iis")
+        self.update_pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="tg")
+        self.user_locks: dict[int, threading.Lock] = {}
 
     # ---- login / registration --------------------------------------------
     def student(self, tg_id: int):
@@ -301,14 +351,15 @@ class Bot:
                 ["📊 Сводка", "🔄 Расписание"],
                 ["📚 Темы", "🏆 Статистика"],
                 ["👥 Группа", "🧾 Справки"],
+                ["👥 Друзья", "✉️ Написать"],
                 ["📅 Мои пары", "📄 Моя справка"],
                 ["ℹ️ Помощь"],
             ]
         else:
             rows = [
                 ["📅 Мои пары", "✅ Отметиться"],
-                ["📄 Моя справка", "⚙️ Подгруппа"],
-                ["ℹ️ Помощь"],
+                ["👥 Друзья", "⚙️ Подгруппа"],
+                ["📄 Моя справка", "ℹ️ Помощь"],
             ]
         self.tg.send(tg_id, "Меню всегда внизу. Команды тоже работают.", reply_keyboard(rows))
 
@@ -324,6 +375,262 @@ class Bot:
         for sg in sorted(by):
             lines.append(f"Подгруппа {sg or '—'}: {len(by[sg])}")
         self.tg.send(tg_id, "\n".join(lines))
+
+    def dm_menu(self, tg_id: int, page: int = 0) -> None:
+        if not self.require_owner(tg_id):
+            return
+        people = [st for st in self.db.roster() if st["telegram_id"]]
+        if not people:
+            self.tg.send(tg_id, "Пока никто не зарегистрирован — писать некому.")
+            return
+        per_page = 10
+        pages = (len(people) + per_page - 1) // per_page
+        page = max(0, min(page, pages - 1))
+        chunk = people[page * per_page:(page + 1) * per_page]
+        rows = [[(short(st["fio"]), f"dm:{st['student_id']}")] for st in chunk]
+        nav = []
+        if page > 0:
+            nav.append(("←", f"dmpage:{page - 1}"))
+        nav.append((f"{page + 1}/{pages}", "noop"))
+        if page + 1 < pages:
+            nav.append(("→", f"dmpage:{page + 1}"))
+        rows.append(nav)
+        self.tg.send(tg_id, "Кому написать лично?", keyboard(rows))
+
+    def dm_start(self, tg_id: int, student_id: int) -> None:
+        if not self.require_owner(tg_id):
+            return
+        st = self.db.student_by_id(student_id)
+        if not st or not st["active"]:
+            self.tg.send(tg_id, "Студент не найден.")
+            return
+        if not st["telegram_id"]:
+            self.tg.send(tg_id, f"{st['fio']} ещё не зарегистрирован в боте.")
+            return
+        self.db.set_state(tg_id, "dm_text", {"student_id": student_id})
+        self.tg.send(
+            tg_id,
+            f"Сообщение для {st['fio']}.\nНапиши текст одним сообщением.",
+        )
+
+    def send_dm(self, tg_id: int, student_id: int, text: str) -> None:
+        st = self.db.student_by_id(student_id)
+        if not st or not st["telegram_id"]:
+            self.tg.send(tg_id, "Получатель не найден или не зарегистрирован.")
+            return
+        text = text.strip()
+        if not text:
+            self.tg.send(tg_id, "Пустое сообщение — отмена.")
+            return
+        try:
+            self.tg.send(
+                int(st["telegram_id"]),
+                f"Сообщение от старосты:\n\n{text[:3500]}",
+            )
+            self.db.audit(tg_id, "dm", {"target": student_id, "len": len(text)})
+            self.tg.send(tg_id, f"Отправлено: {st['fio']}.")
+        except RuntimeError as exc:
+            self.tg.send(tg_id, f"Не отправлено: {exc}")
+
+    def friends_menu(self, tg_id: int) -> None:
+        st = self.student(tg_id)
+        if not st:
+            self.tg.send(tg_id, "Сначала регистрация: /start")
+            return
+        sid = int(st["student_id"])
+        friends = self.db.friends(sid)[:10]
+        incoming = self.db.pending_in(sid)
+        outgoing = self.db.pending_out(sid)
+        lines = ["👥 Друзья"]
+        rows = []
+        if incoming:
+            lines.append("Заявки:")
+            for other in incoming:
+                lines.append(f"— {other['fio']}")
+                rows.append([
+                    ("Принять", f"facc:{other['student_id']}"),
+                    ("Отклонить", f"fdec:{other['student_id']}"),
+                ])
+        if friends:
+            lines.append("Мои друзья:")
+            for other in friends:
+                lines.append(f"— {other['fio']}")
+                rows.append([(f"Отметить {short(other['fio'])}", f"fmark:{other['student_id']}")])
+        else:
+            lines.append("Пока никого. Добавь друга по фамилии.")
+        if outgoing:
+            lines.append("Ждут ответа: " + ", ".join(short(x["fio"]) for x in outgoing))
+        rows.append([("➕ Добавить друга", "fadd:0")])
+        self.tg.send(tg_id, "\n".join(lines), keyboard(rows))
+
+    def friend_add_menu(self, tg_id: int, page: int = 0) -> None:
+        st = self.student(tg_id)
+        if not st:
+            self.tg.send(tg_id, "Сначала регистрация: /start")
+            return
+        sid = int(st["student_id"])
+        blocked = {int(x["student_id"]) for x in self.db.friends(sid)}
+        blocked |= {int(x["student_id"]) for x in self.db.pending_in(sid)}
+        blocked |= {int(x["student_id"]) for x in self.db.pending_out(sid)}
+        people = [p for p in self.db.roster()
+                  if int(p["student_id"]) != sid
+                  and p["telegram_id"]
+                  and int(p["student_id"]) not in blocked]
+        if not people:
+            self.tg.send(tg_id, "Некого добавлять: все уже в друзьях или без бота.")
+            return
+        per_page = 10
+        pages = (len(people) + per_page - 1) // per_page
+        page = max(0, min(page, pages - 1))
+        chunk = people[page * per_page:(page + 1) * per_page]
+        rows = [[(short(p["fio"]), f"freq:{p['student_id']}")] for p in chunk]
+        nav = []
+        if page > 0:
+            nav.append(("←", f"fapage:{page - 1}"))
+        nav.append((f"{page + 1}/{pages}", "noop"))
+        if page + 1 < pages:
+            nav.append(("→", f"fapage:{page + 1}"))
+        rows.append(nav)
+        self.tg.send(tg_id, "Кому отправить заявку?", keyboard(rows))
+
+    def friend_request(self, tg_id: int, target_id: int) -> None:
+        actor = self.student(tg_id)
+        target = self.db.student_by_id(target_id)
+        if not actor or not target or not target["active"]:
+            self.tg.send(tg_id, "Не нашёл студента.")
+            return
+        if not target["telegram_id"]:
+            self.tg.send(tg_id, f"{target['fio']} ещё не зарегистрирован в боте.")
+            return
+        status = self.db.friend_request(int(actor["student_id"]), target_id)
+        if status == "already":
+            self.tg.send(tg_id, "Вы уже друзья.")
+            return
+        if status == "pending":
+            self.tg.send(tg_id, "Заявка уже отправлена или ждёт ответа.")
+            return
+        self.db.audit(tg_id, "friend_request", {"target": target_id})
+        try:
+            self.tg.send(
+                int(target["telegram_id"]),
+                f"Заявка в друзья от {actor['fio']}.",
+                keyboard([[("Принять", f"facc:{actor['student_id']}"),
+                           ("Отклонить", f"fdec:{actor['student_id']}")]]),
+            )
+            self.tg.send(tg_id, f"Заявка отправлена: {target['fio']}.")
+        except RuntimeError as exc:
+            self.tg.send(tg_id, f"Не отправлено: {exc}")
+
+    def friend_accept(self, tg_id: int, requester_id: int) -> None:
+        st = self.student(tg_id)
+        if not st:
+            return
+        if self.db.friend_accept(requester_id, int(st["student_id"])):
+            self.db.audit(tg_id, "friend_accept", {"requester": requester_id})
+            self.tg.send(tg_id, "Заявка принята.")
+            other = self.db.student_by_id(requester_id)
+            if other and other["telegram_id"]:
+                try:
+                    self.tg.send(int(other["telegram_id"]), f"{st['fio']} принял заявку в друзья.")
+                except RuntimeError:
+                    pass
+        else:
+            self.tg.send(tg_id, "Заявка уже неактуальна.")
+
+    def friend_decline(self, tg_id: int, requester_id: int) -> None:
+        st = self.student(tg_id)
+        if not st:
+            return
+        self.db.friend_decline(requester_id, int(st["student_id"]))
+        self.tg.send(tg_id, "Заявка отклонена.")
+
+    def friend_mark_menu(self, tg_id: int, target_id: int) -> None:
+        actor = self.student(tg_id)
+        target = self.db.student_by_id(target_id)
+        if not actor or not target:
+            self.tg.send(tg_id, "Не нашёл студента.")
+            return
+        if not self.db.are_friends(int(actor["student_id"]), target_id):
+            self.tg.send(tg_id, "Отмечать можно только друзей.")
+            return
+        lessons = self.lessons_for_student(target, today_iso(self.cfg.timezone))
+        if not lessons:
+            self.tg.send(tg_id, f"У {target['fio']} сегодня нет пар.")
+            return
+        lines = [f"{target['fio']}, {pretty_day(today_iso(self.cfg.timezone))}:"]
+        for i, les in enumerate(lessons, 1):
+            lines.append(f"{i}. {les['subject']} {les['lesson_type']} ({les['hours']} ч)")
+        rows = [[("✅ На всех", f"fall:{target_id}:p"),
+                 ("❌ Нет", f"fall:{target_id}:n")],
+                [("Нет: уваж.", f"fall:{target_id}:r"),
+                 ("Подробнее", f"fdetail:{target_id}")]]
+        self.tg.send(tg_id, "\n".join(lines), keyboard(rows))
+
+    def friend_mark_all(self, tg_id: int, target_id: int, status: str) -> None:
+        actor = self.student(tg_id)
+        target = self.db.student_by_id(target_id)
+        if not actor or not target or not self.db.are_friends(int(actor["student_id"]), target_id):
+            self.tg.send(tg_id, "Можно отмечать только друзей.")
+            return
+        lessons = self.lessons_for_student(target, today_iso(self.cfg.timezone))
+        marked = 0
+        blocked = 0
+        for les in lessons:
+            old = self.db.attendance_for(int(les["lesson_id"])).get(target_id)
+            if old and (str(old["source"]).startswith("self") or str(old["source"]) == "starosta"):
+                blocked += 1
+                continue
+            eff = status
+            if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
+                eff = "absent_respectful"
+            self.db.set_attendance(int(les["lesson_id"]), target_id, eff, f"friend:{tg_id}")
+            marked += 1
+        self.db.audit(tg_id, "friend_mark", {"target": target_id, "n": marked})
+        self.tg.send(tg_id, f"{target['fio']}: отмечено {marked} пар." + (f" Уже было: {blocked}." if blocked else ""))
+        if target["telegram_id"]:
+            try:
+                self.tg.send(int(target["telegram_id"]), f"{actor['fio']} отметил тебя как друга. Если ошибка — /me.")
+            except RuntimeError:
+                pass
+
+    def friend_detail(self, tg_id: int, target_id: int) -> None:
+        actor = self.student(tg_id)
+        target = self.db.student_by_id(target_id)
+        if not actor or not target or not self.db.are_friends(int(actor["student_id"]), target_id):
+            self.tg.send(tg_id, "Можно отмечать только друзей.")
+            return
+        lessons = self.lessons_for_student(target, today_iso(self.cfg.timezone))
+        for les in lessons:
+            self.tg.send(
+                tg_id,
+                f"{les['subject']} {les['lesson_type']} ({les['hours']} ч)",
+                keyboard([[
+                    ("Был", f"fatt:{target_id}:{les['lesson_id']}:p"),
+                    ("Нет", f"fatt:{target_id}:{les['lesson_id']}:n"),
+                    ("Нет уваж.", f"fatt:{target_id}:{les['lesson_id']}:r"),
+                ]]),
+            )
+
+    def friend_single(self, tg_id: int, target_id: int, lesson_id: int, status: str) -> None:
+        actor = self.student(tg_id)
+        target = self.db.student_by_id(target_id)
+        les = self.db.lesson(lesson_id)
+        if not actor or not target or not les or not self.db.are_friends(int(actor["student_id"]), target_id):
+            self.tg.send(tg_id, "Можно отмечать только друзей.")
+            return
+        if target_id not in {int(x["student_id"]) for x in self.db.roster_for_lesson(les)}:
+            self.tg.send(tg_id, "Он не в списке этой пары.")
+            return
+        old = self.db.attendance_for(lesson_id).get(target_id)
+        if old and (str(old["source"]).startswith("self") or str(old["source"]) == "starosta"):
+            self.tg.send(tg_id, "Эта отметка уже подтверждена — не трогаю.")
+            return
+        eff = status
+        if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
+            eff = "absent_respectful"
+        self.db.set_attendance(lesson_id, target_id, eff, f"friend:{tg_id}")
+        self.db.audit(tg_id, "friend_single", {"target": target_id, "lesson": lesson_id})
+        self.tg.send(tg_id, f"Записал: {target['fio']} — {les['subject']} {les['lesson_type']}.")
 
     def reg_fio(self, tg_id: int, text: str) -> None:
         found = self.db.find_student_by_fio(text)
@@ -395,7 +702,10 @@ class Bot:
     def sync(self, tg_id: int) -> None:
         if not self.require_owner(tg_id):
             return
-        self.tg.send(tg_id, "Синхронизирую ИИС: студенты, предметы, занятия…")
+        self.tg.send(tg_id, "Синхронизирую ИИС в фоне: студенты, предметы, занятия…")
+        self.pool.submit(self._sync_worker, tg_id)
+
+    def _sync_worker(self, tg_id: int) -> None:
         try:
             client = self.iis()
             students = client.headman_students()
@@ -453,6 +763,9 @@ class Bot:
             )
         except (IisError, IisAuthError) as exc:
             self.tg.send(tg_id, f"ИИС: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            LOG.exception("sync worker failed")
+            self.tg.send(tg_id, f"Синхронизация упала: {exc}")
 
     # ---- daily / today ----------------------------------------------------
     def today_lessons(self):
@@ -472,7 +785,7 @@ class Bot:
                 keyboard([[("🔄 Обновить расписание", "sync")]]),
             )
             return
-        lines = [f"Сегодня {datetime.now(self.tz).strftime('%d.%m.%Y')}:"]
+        lines = [f"Сегодня {pretty_day(datetime.now(self.tz).date().isoformat())}:"]
         rows = []
         for i, les in enumerate(lessons, 1):
             roster = self.db.roster_for_lesson(les)
@@ -512,7 +825,7 @@ class Bot:
 
         sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
         lines = [
-            f"{les['subject']} {les['lesson_type']}{sg}, {les['date']} ({les['hours']} ч)",
+            f"{les['subject']} {les['lesson_type']}{sg}, {pretty_day(les['date'])} ({les['hours']} ч)",
             f"Тема: {les['topic'] or '—'}",
             f"Были ({len(groups['present'])}): {', '.join(groups['present']) or '—'}",
             f"Нет уваж. ({len(groups['respectful'])}): {', '.join(groups['respectful']) or '—'}",
@@ -533,7 +846,7 @@ class Bot:
         self.tg.send(tg_id, "\n".join(lines), keyboard(rows))
 
     # ---- student self-marking ---------------------------------------------
-    def self_mark(self, tg_id: int, lesson_id: int, status: str) -> tuple[bool, str]:
+    def self_mark(self, tg_id: int, lesson_id: int, status: str, origin: str = "dm") -> tuple[bool, str]:
         st = self.student(tg_id)
         if not st:
             return False, "Сначала регистрация: /start"
@@ -552,10 +865,10 @@ class Bot:
             if self.db.already_omitted(lesson_id, int(st["student_id"])):
                 return False, "Этот пропуск уже отправлен в ИИС — исправляет только староста"
         if status == "absent_disrespectful" and self.db.active_spravka(int(st["student_id"]), les["date"]):
-            self.db.set_attendance(lesson_id, int(st["student_id"]), "absent_respectful", "self")
+            self.db.set_attendance(lesson_id, int(st["student_id"]), "absent_respectful", f"self_{origin}")
             self.db.note_response(lesson_id, int(st["student_id"]))
             return True, "У тебя активная справка — поставил уважительный пропуск"
-        self.db.set_attendance(lesson_id, int(st["student_id"]), status, "self")
+        self.db.set_attendance(lesson_id, int(st["student_id"]), status, f"self_{origin}")
         self.db.note_response(lesson_id, int(st["student_id"]))
         return True, {
             "present": "Записал: ты на паре",
@@ -563,7 +876,7 @@ class Bot:
             "absent_disrespectful": "Записал: нет, неуважительная",
         }[status]
 
-    def self_mark_all(self, tg_id: int, day: str, status: str) -> None:
+    def self_mark_all(self, tg_id: int, day: str, status: str, origin: str = "dm") -> None:
         st = self.student(tg_id)
         if not st:
             self.tg.send(tg_id, "Сначала регистрация: /start")
@@ -583,7 +896,7 @@ class Bot:
             if int(st["student_id"]) in att:
                 skipped += 1
                 continue
-            ok, msg = self.self_mark(tg_id, int(les["lesson_id"]), status)
+            ok, msg = self.self_mark(tg_id, int(les["lesson_id"]), status, origin)
             if ok:
                 marked += 1
             else:
@@ -615,7 +928,7 @@ class Bot:
         blocked = 0
         for les in lessons:
             old = self.db.attendance_for(int(les["lesson_id"])).get(target_id)
-            if old and str(old["source"]) in {"self", "starosta"}:
+            if old and (str(old["source"]).startswith("self") or str(old["source"]) == "starosta"):
                 blocked += 1
                 continue
             eff = status
@@ -648,7 +961,7 @@ class Bot:
         if not lessons:
             self.tg.send(tg_id, "У него сегодня нет пар.")
             return
-        self.tg.send(tg_id, f"{target['fio']}, {day}:")
+        self.tg.send(tg_id, f"{target['fio']}, {pretty_day(day)}:")
         for les in lessons:
             self.tg.send(
                 tg_id,
@@ -671,7 +984,7 @@ class Bot:
             self.tg.send(tg_id, "Он не в списке этой пары.")
             return
         old = self.db.attendance_for(lesson_id).get(target_id)
-        if old and str(old["source"]) in {"self", "starosta"}:
+        if old and (str(old["source"]).startswith("self") or str(old["source"]) == "starosta"):
             self.tg.send(tg_id, "Эта отметка уже подтверждена — не трогаю.")
             return
         eff = status
@@ -695,7 +1008,7 @@ class Bot:
             self.tg.send(tg_id, "На сегодня занятий нет.")
             return
         if not detail:
-            text, rows = self.schedule_text(st, lessons, f"Пары на {day}:")
+            text, rows = self.schedule_text(st, lessons, f"Пары на {pretty_day(day)}:")
             self.tg.send(
                 tg_id,
                 text + "\n\nОбычно ты на всех. Если был только на части — «Подробнее».",
@@ -706,7 +1019,7 @@ class Bot:
             sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
             self.tg.send(
                 tg_id,
-                f"{les['subject']} {les['lesson_type']}{sg}, {les['date']} ({les['hours']} ч)",
+                f"{les['subject']} {les['lesson_type']}{sg}, {pretty_day(les['date'])} ({les['hours']} ч)",
                 keyboard([[
                     ("Я на паре", f"att:{les['lesson_id']}:p"),
                     ("Нет: уваж.", f"att:{les['lesson_id']}:r"),
@@ -730,7 +1043,7 @@ class Bot:
 
     def post_call(self, les) -> None:
         text = (
-            f"Перекличка: {les['subject']} {les['lesson_type']}, {les['date']} "
+            f"Перекличка: {les['subject']} {les['lesson_type']}, {pretty_day(les['date'])} "
             f"({les['hours']} ч).\nОтметься сам:"
         )
         self.tg.send(
@@ -783,7 +1096,7 @@ class Bot:
             return
         sent_group = False
         if self.cfg.group_chat_id:
-            header = f"{now.strftime('%d.%m.%Y')} — пары группы {self.cfg.group_name}:"
+            header = f"{pretty_day(now.date().isoformat())} — пары группы {self.cfg.group_name}:"
             text, rows = self.schedule_text(None, lessons, header)
             try:
                 self.tg.send(self.cfg.group_chat_id, text, keyboard(rows), self.cfg.group_thread_id)
@@ -802,7 +1115,7 @@ class Bot:
                 continue
             text, rows = self.schedule_text(
                 st, own,
-                f"Доброе утро. Пары на {now.strftime('%d.%m.%Y')}:",
+                f"Доброе утро. Пары на {pretty_day(now.date().isoformat())}:",
             )
             try:
                 self.tg.send(int(st["telegram_id"]), text, keyboard(rows))
@@ -990,7 +1303,7 @@ class Bot:
             self.tg.send(tg_id, "Занятие не найдено.")
             return
         entries, skipped = self.write_entries(les)
-        lines = [f"{les['subject']} {les['lesson_type']}, {les['date']}, {les['hours']} ч"]
+        lines = [f"{les['subject']} {les['lesson_type']}, {pretty_day(les['date'])}, {les['hours']} ч"]
         if entries:
             lines.append("Будет выставлено:")
             for sid, sid_name, _ in entries:
@@ -1034,15 +1347,18 @@ class Bot:
         if not self.cfg.iis_write:
             self.tg.send(tg_id, "IIS_WRITE=0 — запись выключена.")
             return
+        self.tg.send(tg_id, "Проверяю ИИС и выставляю в фоне… Отменить в ИИС нельзя.")
+        self.pool.submit(self._confirm_write_worker, tg_id, lesson_id)
+
+    def _confirm_write_worker(self, tg_id: int, lesson_id: int) -> None:
         les = self.db.lesson(lesson_id)
         if not les:
             self.tg.send(tg_id, "Занятие не найдено.")
             return
-        entries, skipped = self.write_entries(les)
+        entries, _skipped = self.write_entries(les)
         if not entries:
             self.tg.send(tg_id, "Нечего выставлять.")
             return
-        self.tg.send(tg_id, f"Выставляю в ИИС: {len(entries)} пропуск(ов)… Отменить в ИИС нельзя.")
         try:
             client = self.iis()
             data = client.headman_data(int(les["term_hours_id"]))
@@ -1081,6 +1397,9 @@ class Bot:
             self.tg.send(tg_id, msg)
         except (IisError, IisAuthError) as exc:
             self.tg.send(tg_id, f"ИИС: {exc}")
+        except Exception as exc:  # noqa: BLE001
+            LOG.exception("write worker failed")
+            self.tg.send(tg_id, f"Запись упала: {exc}")
 
     # ---- spravki ----------------------------------------------------------
     def spravka_cmd(self, tg_id: int, text: str) -> None:
@@ -1145,8 +1464,9 @@ class Bot:
         if not self.require_owner(tg_id):
             return
         rows = self.db.stats()
-        if not rows:
-            self.tg.send(tg_id, "Статистики пока нет: никто ещё не отмечался сам.")
+        sources = self.db.source_stats()
+        if not rows and not sources:
+            self.tg.send(tg_id, "Статистики пока нет: никто ещё не отмечался.")
             return
         total = sum(int(r["total"]) for r in rows)
         present = sum(int(r["present"] or 0) for r in rows)
@@ -1158,10 +1478,35 @@ class Bot:
         leaders = sorted(rows, key=lambda r: int(r["present"] or 0), reverse=True)[:3]
         walkers = sorted(rows, key=lambda r: int(r["disrespectful"] or 0), reverse=True)[:3]
         walkers = [r for r in walkers if int(r["disrespectful"] or 0) > 0]
+        roster = self.db.roster()
+        registered = sum(1 for st in roster if st["telegram_id"])
+        lessons = self.lessons_on_day(today_iso(self.cfg.timezone))
+        cells = sum(len(self.db.roster_for_lesson(les)) for les in lessons)
+        marked = sum(len(self.db.attendance_for(int(les["lesson_id"]))) for les in lessons)
+        source_labels = {
+            "self_group": "из группы",
+            "self_dm": "из ЛС",
+            "self": "старые self",
+            "starosta": "староста",
+        }
+        source_lines = []
+        for r in sources:
+            src = str(r["source"])
+            label = source_labels.get(src)
+            if not label and src.startswith("peer"):
+                label = "одногруппники"
+            if not label and src.startswith("friend"):
+                label = "друзья"
+            if label:
+                source_lines.append(f"{label}: {int(r['marks'])} отм. / {int(r['people'])} чел.")
         lines = [
-            "📊 Статистика самоотметок",
-            f"Всего: {total} · был {present} · уваж. {respectful} · неуваж. {disrespect}",
+            "📊 Статистика",
+            f"Группа: {len(roster)} активных · {registered} в боте · {len(roster) - registered} без бота",
+            f"Сегодня: {marked}/{cells} ячеек отмечено · {len(lessons)} пар",
+            f"Самоотметки: {total} · был {present} · уваж. {respectful} · неуваж. {disrespect}",
         ]
+        if source_lines:
+            lines.append("Источники: " + " · ".join(source_lines))
         if fastest:
             lines.append("⚡ Быстрее всех:")
             lines += [f"— {r['fio']}: {self.fmt_sec(r['avg_sec'])}" for r in fastest]
@@ -1202,7 +1547,7 @@ class Bot:
             day = today_iso(self.cfg.timezone)
         if day:
             lessons = self.lessons_on_day(day)
-            title = f"Темы на {day}:"
+            title = f"Темы на {pretty_day(day)}:"
         else:
             lessons = self.lessons_on_day(today_iso(self.cfg.timezone))
             title = f"Темы на {today_iso(self.cfg.timezone)} (сегодня):"
@@ -1227,7 +1572,7 @@ class Bot:
         self.db.set_state(tg_id, "topic_text", {"lesson_id": lesson_id})
         self.tg.send(
             tg_id,
-            f"Тема для {les['subject']} {les['lesson_type']} ({les['date']}):\n"
+            f"Тема для {les['subject']} {les['lesson_type']} ({pretty_day(les['date'])}):\n"
             f"Сейчас: {les['topic'] or '—'}\n\nОтправь новый текст темы.",
         )
 
@@ -1257,6 +1602,10 @@ class Bot:
         if not state:
             return False
         name, data = state
+        if name == "dm_text":
+            self.db.clear_state(tg_id)
+            self.send_dm(tg_id, int(data.get("student_id") or 0), text)
+            return True
         if name == "reg_code":
             code, until = self.reg_code_state()
             if not code or not until or datetime.now(self.tz) > until:
@@ -1326,6 +1675,8 @@ class Bot:
             "🧾 Справки": self.spravka_list,
             "📄 Моя справка": lambda uid: self.spravka_cmd(uid, "/spravka"),
             "⚙️ Подгруппа": self.subgroup_menu,
+            "👥 Друзья": self.friends_menu,
+            "✉️ Написать": self.dm_menu,
             "ℹ️ Помощь": self.help,
         }
         if chat_id == tg_id and text in aliases:
@@ -1341,6 +1692,8 @@ class Bot:
             "/whoami": self.whoami,
             "/subgroup": self.subgroup_menu,
             "/menu": self.main_menu,
+            "/dm": self.dm_menu,
+            "/friends": self.friends_menu,
             "/stats": self.stats,
         }
         cmd = text.split()[0].split("@")[0] if text.startswith("/") else ""
@@ -1414,6 +1767,8 @@ class Bot:
             "/stats — статистика и лидерборд (староста)\n"
             "/topics — темы занятий на сегодня (староста)\n"
             "/regcode — код регистрации на 72 часа (староста)\n"
+            "/dm — написать студенту лично (староста)\n"
+            "/friends — друзья и заявки\n"
             "/subgroup — сменить подгруппу\n"
             "/whoami — мой id и роль"
         )
@@ -1424,6 +1779,9 @@ class Bot:
         data = str(cb.get("data") or "")
         cb_id = str(cb.get("id") or "")
         parts = data.split(":")
+        msg_obj = cb.get("message") or {}
+        chat_obj = msg_obj.get("chat") or {}
+        origin = "group" if chat_obj.get("type") in {"group", "supergroup"} else "dm"
         try:
             if parts[0] == "noop":
                 self.tg.answer(cb_id, "")
@@ -1462,7 +1820,7 @@ class Bot:
             if parts[0] == "att":
                 ok, msg = self.self_mark(tg_id, int(parts[1]), {
                     "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
-                }[parts[2]])
+                }[parts[2]], origin)
                 self.tg.answer(cb_id, msg, not ok)
                 return
             if parts[0] == "all":
@@ -1472,7 +1830,7 @@ class Bot:
                 self.tg.answer(cb_id, "Записываю")
                 self.self_mark_all(tg_id, parts[1], {
                     "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
-                }[parts[2]])
+                }[parts[2]], origin)
                 return
             if parts[0] == "detail":
                 if not self.student(tg_id):
@@ -1505,12 +1863,58 @@ class Bot:
                     "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
                 }[parts[3]])
                 return
+            if parts[0] == "fadd":
+                self.tg.answer(cb_id, "")
+                self.friend_add_menu(tg_id, int(parts[1]))
+                return
+            if parts[0] == "fapage":
+                self.tg.answer(cb_id, "")
+                self.friend_add_menu(tg_id, int(parts[1]))
+                return
+            if parts[0] == "freq":
+                self.tg.answer(cb_id, "Заявка")
+                self.friend_request(tg_id, int(parts[1]))
+                return
+            if parts[0] == "facc":
+                self.tg.answer(cb_id, "Принято")
+                self.friend_accept(tg_id, int(parts[1]))
+                return
+            if parts[0] == "fdec":
+                self.tg.answer(cb_id, "Отклонено")
+                self.friend_decline(tg_id, int(parts[1]))
+                return
+            if parts[0] == "fmark":
+                self.tg.answer(cb_id, "")
+                self.friend_mark_menu(tg_id, int(parts[1]))
+                return
+            if parts[0] == "fall":
+                self.tg.answer(cb_id, "Записываю")
+                self.friend_mark_all(tg_id, int(parts[1]), {
+                    "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
+                }[parts[2]])
+                return
+            if parts[0] == "fdetail":
+                self.tg.answer(cb_id, "")
+                self.friend_detail(tg_id, int(parts[1]))
+                return
+            if parts[0] == "fatt":
+                self.tg.answer(cb_id, "Записал")
+                self.friend_single(tg_id, int(parts[1]), int(parts[2]), {
+                    "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
+                }[parts[3]])
+                return
             if not self.is_owner(tg_id):
                 self.tg.answer(cb_id, "Только староста", True)
                 return
             if parts[0] == "open":
                 self.tg.answer(cb_id, "")
                 self.open_lesson(tg_id, int(parts[1]))
+            elif parts[0] == "dm":
+                self.tg.answer(cb_id, "")
+                self.dm_start(tg_id, int(parts[1]))
+            elif parts[0] == "dmpage":
+                self.tg.answer(cb_id, "")
+                self.dm_menu(tg_id, int(parts[1]))
             elif parts[0] == "sync":
                 self.tg.answer(cb_id, "Обновляю")
                 self.sync(tg_id)
@@ -1544,6 +1948,23 @@ class Bot:
             self.tg.answer(cb_id, "Кнопка устарела", True)
 
     # ---- loop -------------------------------------------------------------
+    def _dispatch_update(self, upd: dict) -> None:
+        if "message" in upd:
+            uid = int((upd["message"].get("from") or {}).get("id") or 0)
+        elif "callback_query" in upd:
+            uid = int((upd["callback_query"].get("from") or {}).get("id") or 0)
+        else:
+            uid = 0
+        lock = self.user_locks.setdefault(uid, threading.Lock())
+        with lock:
+            try:
+                if "message" in upd:
+                    self.handle_message(upd["message"])
+                elif "callback_query" in upd:
+                    self.handle_callback(upd["callback_query"])
+            except Exception as exc:  # noqa: BLE001
+                LOG.exception("update failed: %s", exc)
+
     def run(self) -> None:
         me = self.tg.call("getMe")
         self.username = str((me or {}).get("username") or "")
@@ -1558,32 +1979,31 @@ class Bot:
                 {"command": "stats", "description": "Статистика"},
                 {"command": "spravka", "description": "Справка"},
                 {"command": "regcode", "description": "Код регистрации"},
+                {"command": "dm", "description": "Написать студенту"},
+                {"command": "friends", "description": "Друзья"},
                 {"command": "help", "description": "Помощь"},
             ])
         except RuntimeError as exc:
             LOG.warning("setMyCommands: %s", exc)
         self.apply_subgroups()
+        sd_notify("READY=1")
         self.maybe_daily()
         self.maybe_remind()
         self.maybe_nudge()
         self.maybe_backup()
         self.maybe_end()
         while True:
+            sd_notify("WATCHDOG=1")
             try:
                 updates = self.tg.get_updates(self.offset) or []
             except RuntimeError as exc:
                 LOG.warning("getUpdates: %s", exc)
+                sd_notify("WATCHDOG=1")
                 time.sleep(3)
                 continue
             for upd in updates:
                 self.offset = max(self.offset, int(upd.get("update_id") or 0) + 1)
-                try:
-                    if "message" in upd:
-                        self.handle_message(upd["message"])
-                    elif "callback_query" in upd:
-                        self.handle_callback(upd["callback_query"])
-                except Exception as exc:  # noqa: BLE001
-                    LOG.exception("update failed: %s", exc)
+                self.update_pool.submit(self._dispatch_update, upd)
             try:
                 self.maybe_daily()
                 self.maybe_remind()
@@ -1601,6 +2021,7 @@ def main() -> None:
         stream=sys.stdout,
     )
     load_env(ENV_FILE)
+    faulthandler.enable()
     cfg = Config.from_env()
     if not cfg.token:
         sys.exit("BOT_TOKEN не задан в .env")

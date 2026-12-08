@@ -76,6 +76,18 @@ class CoreTests(unittest.TestCase):
         self.db.set_setting("reg_code_until", "2000-01-01T00:00:00+03:00")
         self.assertFalse(b.registration_open())
 
+    def test_friends_mutual(self):
+        self.db.register(10, 1, 1, "student")
+        self.db.register(20, 2, 1, "student")
+        self.assertEqual(self.db.friend_request(1, 2), "sent")
+        self.assertEqual(self.db.friend_status(1, 2), "pending")
+        self.assertFalse(self.db.are_friends(1, 2))
+        self.assertTrue(self.db.friend_accept(1, 2))
+        self.assertTrue(self.db.are_friends(2, 1))
+        self.assertEqual(len(self.db.friends(1)), 1)
+        self.assertEqual(self.db.friend_request(1, 2), "already")
+        self.assertFalse(self.db.are_friends(1, 3))
+
     def test_edit_until_iis_push(self):
         b = Bot(cfg(), self.db)
         self.db.register(10, 1, 1, "student")
