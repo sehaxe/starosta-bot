@@ -632,6 +632,9 @@ class Bot:
             if old and (str(old["source"]).startswith("self") or str(old["source"]) == "starosta"):
                 blocked += 1
                 continue
+            if self.db.already_omitted(int(les["lesson_id"]), target_id):
+                blocked += 1
+                continue
             eff = status
             if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
                 eff = "absent_respectful"
@@ -689,6 +692,9 @@ class Bot:
         old = self.db.attendance_for(lesson_id).get(target_id)
         if old and (str(old["source"]).startswith("self") or str(old["source"]) == "starosta"):
             self.tg.send(tg_id, "Эта отметка уже подтверждена — не трогаю.")
+            return
+        if self.db.already_omitted(lesson_id, target_id):
+            self.tg.send(tg_id, "Этот пропуск уже отправлен в ИИС — не трогаю.")
             return
         eff = status
         if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
@@ -1023,6 +1029,12 @@ class Bot:
                 return False, "Староста уже отметил тебя — напиши ему, если ошибка"
             if self.db.already_omitted(lesson_id, int(st["student_id"])):
                 return False, "Этот пропуск уже отправлен в ИИС — исправляет только староста"
+        if old and (str(old["source"]).startswith("friend:") or str(old["source"]).startswith("peer:")):
+            self.db.audit(tg_id, "self_override", {
+                "lesson": lesson_id,
+                "old_source": str(old["source"]),
+                "old_status": str(old["status"]),
+            })
         eff = status
         if status == "absent_disrespectful" and self.db.active_spravka(int(st["student_id"]), les["date"]):
             eff = "absent_respectful"
@@ -1111,6 +1123,9 @@ class Bot:
             if old and (str(old["source"]).startswith("self") or str(old["source"]) == "starosta"):
                 blocked += 1
                 continue
+            if self.db.already_omitted(int(les["lesson_id"]), target_id):
+                blocked += 1
+                continue
             eff = status
             if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
                 eff = "absent_respectful"
@@ -1179,6 +1194,9 @@ class Bot:
         old = self.db.attendance_for(lesson_id).get(target_id)
         if old and (str(old["source"]).startswith("self") or str(old["source"]) == "starosta"):
             self.tg.send(tg_id, "Эта отметка уже подтверждена — не трогаю.")
+            return
+        if self.db.already_omitted(lesson_id, target_id):
+            self.tg.send(tg_id, "Этот пропуск уже отправлен в ИИС — не трогаю.")
             return
         eff = status
         if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
