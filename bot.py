@@ -1087,7 +1087,7 @@ class Bot:
     def maybe_daily(self) -> None:
         now = datetime.now(self.tz)
         key = f"{now.date().isoformat()} {self.cfg.daily_hour:02d}:{self.cfg.daily_minute:02d}"
-        if now.strftime("%H:%M") < f"{self.cfg.daily_hour:02d}:{self.cfg.daily_minute:02d}":
+        if now.hour != self.cfg.daily_hour or now.minute < self.cfg.daily_minute:
             return
         if self.db.setting("last_daily") == key:
             return
@@ -1131,7 +1131,7 @@ class Bot:
     def maybe_remind(self) -> None:
         now = datetime.now(self.tz)
         key = f"{now.date().isoformat()} {self.cfg.remind_hour:02d}"
-        if now.hour < self.cfg.remind_hour:
+        if now.hour != self.cfg.remind_hour:
             return
         if self.db.setting("last_remind") == key:
             return
@@ -1164,7 +1164,7 @@ class Bot:
             return
         now = datetime.now(self.tz)
         key = f"{now.date().isoformat()} {self.cfg.nudge_hour:02d}"
-        if now.hour < self.cfg.nudge_hour:
+        if now.hour != self.cfg.nudge_hour:
             return
         if self.db.setting("last_nudge") == key:
             return
@@ -1217,7 +1217,7 @@ class Bot:
             return
         now = datetime.now(self.tz)
         key = f"{now.date().isoformat()} {self.cfg.end_hour:02d}:{self.cfg.end_minute:02d}"
-        if now.strftime("%H:%M") < f"{self.cfg.end_hour:02d}:{self.cfg.end_minute:02d}":
+        if now.hour != self.cfg.end_hour or now.minute < self.cfg.end_minute:
             return
         if self.db.setting("last_end") == key:
             return
