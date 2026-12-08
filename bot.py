@@ -1374,16 +1374,25 @@ class Bot:
                 self.tg.answer(cb_id, msg, not ok)
                 return
             if parts[0] == "all":
+                if not self.student(tg_id):
+                    self.tg.answer(cb_id, "Сначала /start в личке", True)
+                    return
                 self.tg.answer(cb_id, "Записываю")
                 self.self_mark_all(tg_id, parts[1], {
                     "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
                 }[parts[2]])
                 return
             if parts[0] == "detail":
+                if not self.student(tg_id):
+                    self.tg.answer(cb_id, "Сначала /start в личке", True)
+                    return
                 self.tg.answer(cb_id, "")
                 self.me(tg_id, parts[1], detail=True)
                 return
             if parts[0] == "peer":
+                if not self.student(tg_id):
+                    self.tg.answer(cb_id, "Сначала /start в личке", True)
+                    return
                 sid = int(parts[1])
                 action = parts[2]
                 if action == "d":
@@ -1396,6 +1405,9 @@ class Bot:
                     }[action])
                 return
             if parts[0] == "peeratt":
+                if not self.student(tg_id):
+                    self.tg.answer(cb_id, "Сначала /start в личке", True)
+                    return
                 self.tg.answer(cb_id, "Записал")
                 self.peer_single(tg_id, int(parts[1]), int(parts[2]), {
                     "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
