@@ -1114,14 +1114,28 @@ class Bot:
                     unmarked.add(sid)
         return len(unmarked)
 
-    def topics(self, tg_id: int) -> None:
+    def topics(self, tg_id: int, arg: str = "") -> None:
         if not self.require_owner(tg_id):
             return
-        lessons = self.today_lessons()
+        if arg and arg not in {"all", "все"}:
+            day = parse_day(arg)
+            if not day:
+                self.tg.send(tg_id, "Дата не поняла. /topics 01.12.2026 или /topics all")
+                return
+        elif arg in {"all", "все"}:
+            day = ""
+        else:
+            day = today_iso(self.cfg.timezone)
+        if day:
+            lessons = self.db.lessons_on(day)
+            title = f"Темы на {day}:"
+        else:
+            lessons = self.db.lessons_on(today_iso(self.cfg.timezone))
+            title = f"Темы на {today_iso(self.cfg.timezone)} (сегодня):"
         if not lessons:
-            self.tg.send(tg_id, "На сегодня занятий нет.")
+            self.tg.send(tg_id, "На эту дату занятий нет.")
             return
-        lines = ["Темы на сегодня:"]
+        lines = [title]
         rows = []
         for i, les in enumerate(lessons, 1):
             topic = str(les["topic"] or "—")
@@ -1237,7 +1251,6 @@ class Bot:
             "/whoami": self.whoami,
             "/subgroup": self.subgroup_menu,
             "/stats": self.stats,
-            "/topics": self.topics,
         }
         cmd = text.split()[0].split("@")[0] if text.startswith("/") else ""
         if cmd in cmds:
@@ -1251,6 +1264,12 @@ class Bot:
                 self.start(msg)
             else:
                 cmds[cmd](tg_id)
+            return
+        if text.startswith("/topics"):
+            if chat_id != tg_id:
+                self.tg.send(chat_id, f"Команды — в личке: @{self.username}")
+                return
+            self.topics(tg_id, text[7:].strip())
             return
         if text.startswith("/spravka"):
             self.spravka_cmd(tg_id, text)
