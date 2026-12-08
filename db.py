@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS lessons (
     lesson_type    TEXT NOT NULL,
     hours          INTEGER NOT NULL,
     subgroup       INTEGER NOT NULL DEFAULT 0,
-    topic          TEXT NOT NULL DEFAULT ''
+    topic          TEXT NOT NULL DEFAULT '',
+    start_time     TEXT NOT NULL DEFAULT '',
+    end_time       TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_lessons_date ON lessons(date);
 
@@ -139,6 +141,10 @@ class Db:
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(lessons)")}
         if "topic" not in cols:
             self.conn.execute("ALTER TABLE lessons ADD COLUMN topic TEXT NOT NULL DEFAULT ''")
+        if "start_time" not in cols:
+            self.conn.execute("ALTER TABLE lessons ADD COLUMN start_time TEXT NOT NULL DEFAULT ''")
+        if "end_time" not in cols:
+            self.conn.execute("ALTER TABLE lessons ADD COLUMN end_time TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def close(self) -> None:
@@ -277,16 +283,19 @@ class Db:
     # ---- lessons ----------------------------------------------------------
     def upsert_lesson(self, lesson: dict) -> None:
         self.conn.execute(
-            "INSERT INTO lessons(lesson_id,term_hours_id,date,subject,lesson_type,hours,subgroup,topic) "
-            "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(lesson_id) DO UPDATE SET "
+            "INSERT INTO lessons(lesson_id,term_hours_id,date,subject,lesson_type,hours,subgroup,topic,start_time,end_time) "
+            "VALUES(?,?,?,?,?,?,?,?,?,?) ON CONFLICT(lesson_id) DO UPDATE SET "
             "term_hours_id=excluded.term_hours_id,date=excluded.date,subject=excluded.subject,"
             "lesson_type=excluded.lesson_type,hours=excluded.hours,subgroup=excluded.subgroup,"
-            "topic=CASE WHEN excluded.topic<>'' THEN excluded.topic ELSE lessons.topic END",
+            "topic=CASE WHEN excluded.topic<>'' THEN excluded.topic ELSE lessons.topic END,"
+            "start_time=CASE WHEN excluded.start_time<>'' THEN excluded.start_time ELSE lessons.start_time END,"
+            "end_time=CASE WHEN excluded.end_time<>'' THEN excluded.end_time ELSE lessons.end_time END",
             (
                 int(lesson["lesson_id"]), int(lesson["term_hours_id"]),
                 str(lesson["date"]), str(lesson["subject"]),
                 str(lesson["lesson_type"]), int(lesson["hours"]),
                 int(lesson.get("subgroup") or 0), str(lesson.get("topic") or ""),
+                str(lesson.get("start_time") or ""), str(lesson.get("end_time") or ""),
             ),
         )
         self.conn.commit()
@@ -302,7 +311,9 @@ class Db:
 
     def lessons_on(self, day: str) -> list[sqlite3.Row]:
         return list(self.conn.execute(
-            "SELECT * FROM lessons WHERE date=? ORDER BY subject,lesson_type,lesson_id", (day,)
+            "SELECT * FROM lessons WHERE date=? "
+            "ORDER BY CASE WHEN start_time='' THEN 1 ELSE 0 END, start_time, subject, lesson_type, lesson_id",
+            (day,),
         ).fetchall())
 
     # ---- IIS omissions snapshot ------------------------------------------

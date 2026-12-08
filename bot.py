@@ -213,6 +213,17 @@ def today_iso(tz: str) -> str:
     return datetime.now(ZoneInfo(tz)).date().isoformat()
 
 
+def lesson_clock(les) -> str:
+    try:
+        start = str(les["start_time"] or "")
+        end = str(les["end_time"] or "")
+    except (KeyError, IndexError):
+        return ""
+    if not start:
+        return ""
+    return f"{start}–{end} " if end else f"{start} "
+
+
 def pretty_day(value: str) -> str:
     try:
         d = datetime.strptime(value, "%Y-%m-%d")
@@ -609,7 +620,7 @@ class Bot:
             return
         lines = [f"{target['fio']}, {pretty_day(today_iso(self.cfg.timezone))}:"]
         for i, les in enumerate(lessons, 1):
-            lines.append(f"{i}. {les['subject']} {les['lesson_type']} ({les['hours']} ч)")
+            lines.append(f"{i}. {lesson_clock(les)}{les['subject']} {les['lesson_type']} ({les['hours']} ч)")
         rows = [[("✅ На всех", f"fall:{target_id}:p"),
                  ("❌ Нет", f"fall:{target_id}:n")],
                 [("Нет: уваж.", f"fall:{target_id}:r"),
@@ -670,7 +681,7 @@ class Bot:
         for les in lessons:
             self.tg.send(
                 tg_id,
-                f"{les['subject']} {les['lesson_type']} ({les['hours']} ч)",
+                f"{lesson_clock(les)}{les['subject']} {les['lesson_type']} ({les['hours']} ч)",
                 keyboard([[
                     ("Был", f"fatt:{target_id}:{les['lesson_id']}:p"),
                     ("Нет", f"fatt:{target_id}:{les['lesson_id']}:n"),
@@ -816,6 +827,11 @@ class Bot:
             students = client.headman_students()
             roster_count = self.db.sync_roster(students)
             self.apply_subgroups()
+            times: dict = {}
+            try:
+                times = client.lesson_times(self.cfg.group_name)
+            except IisError as exc:
+                LOG.warning("schedule times unavailable: %s", exc)
             subjects = client.headman_subjects()
             lesson_count = 0
             mark_count = 0
@@ -840,6 +856,16 @@ class Bot:
                             "subgroup": int(les.get("subgroup") or 0),
                             "topic": str(les.get("topic") or ""),
                         }
+                        sg = int(row["subgroup"])
+                        key = (
+                            row["date"],
+                            row["subject"].strip().casefold(),
+                            row["lesson_type"].strip().casefold(),
+                            sg,
+                        )
+                        clock = times.get(key) or (times.get((key[0], key[1], key[2], 0)) if sg else None)
+                        if clock:
+                            row["start_time"], row["end_time"] = clock
                         if not is_regular_lesson(row):
                             continue
                         lesson_ids.append(lid)
@@ -900,7 +926,7 @@ class Bot:
             unknown = max(0, len(roster) - len(att))
             sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
             lines.append(
-                f"{i}. {les['subject']} {les['lesson_type']}{sg} — "
+                f"{i}. {lesson_clock(les)}{les['subject']} {les['lesson_type']}{sg} — "
                 f"были {present}, нет {absent}, не отм. {unknown}"
             )
             rows.append([(f"Открыть {i}", f"open:{les['lesson_id']}")])
@@ -930,7 +956,7 @@ class Bot:
 
         sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
         lines = [
-            f"{les['subject']} {les['lesson_type']}{sg}, {pretty_day(les['date'])} ({les['hours']} ч)",
+            f"{lesson_clock(les)}{les['subject']} {les['lesson_type']}{sg}, {pretty_day(les['date'])} ({les['hours']} ч)",
             f"Тема: {les['topic'] or '—'}",
             f"Были ({len(groups['present'])}): {', '.join(groups['present']) or '—'}",
             f"Нет уваж. ({len(groups['respectful'])}): {', '.join(groups['respectful']) or '—'}",
@@ -1172,7 +1198,7 @@ class Bot:
         for les in lessons:
             self.tg.send(
                 tg_id,
-                f"{les['subject']} {les['lesson_type']} ({les['hours']} ч)",
+                f"{lesson_clock(les)}{les['subject']} {les['lesson_type']} ({les['hours']} ч)",
                 keyboard([[
                     ("Был", f"peeratt:{target_id}:{les['lesson_id']}:p"),
                     ("Нет", f"peeratt:{target_id}:{les['lesson_id']}:n"),
@@ -1240,7 +1266,7 @@ class Bot:
             sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
             self.tg.send(
                 tg_id,
-                f"{les['subject']} {les['lesson_type']}{sg}, {pretty_day(les['date'])} ({les['hours']} ч)",
+                f"{lesson_clock(les)}{les['subject']} {les['lesson_type']}{sg}, {pretty_day(les['date'])} ({les['hours']} ч)",
                 keyboard([[
                     ("Я на паре", f"att:{les['lesson_id']}:p"),
                     ("Нет: уваж.", f"att:{les['lesson_id']}:r"),
@@ -1264,7 +1290,7 @@ class Bot:
 
     def post_call(self, les) -> None:
         text = (
-            f"Перекличка: {les['subject']} {les['lesson_type']}, {pretty_day(les['date'])} "
+            f"Перекличка: {lesson_clock(les)}{les['subject']} {les['lesson_type']}, {pretty_day(les['date'])} "
             f"({les['hours']} ч).\nОтметься сам:"
         )
         self.tg.send(
@@ -1289,7 +1315,7 @@ class Bot:
         rows = []
         for i, les in enumerate(lessons, 1):
             sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
-            lines.append(f"{i}. {les['subject']} {les['lesson_type']}{sg} ({les['hours']} ч)")
+            lines.append(f"{i}. {lesson_clock(les)}{les['subject']} {les['lesson_type']}{sg} ({les['hours']} ч)")
             if not compact:
                 rows.append([
                     ("Я на паре", f"att:{les['lesson_id']}:p"),
@@ -1524,7 +1550,7 @@ class Bot:
             self.tg.send(tg_id, "Занятие не найдено.")
             return
         entries, skipped = self.write_entries(les)
-        lines = [f"{les['subject']} {les['lesson_type']}, {pretty_day(les['date'])}, {les['hours']} ч"]
+        lines = [f"{lesson_clock(les)}{les['subject']} {les['lesson_type']}, {pretty_day(les['date'])}, {les['hours']} ч"]
         if entries:
             lines.append("Будет выставлено:")
             for sid, sid_name, _ in entries:

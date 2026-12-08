@@ -14,6 +14,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from http.cookiejar import CookieJar
+from datetime import date, datetime, timedelta
 
 BASE = "https://iis.bsuir.by/api/v1"
 TIMEOUT = 20
@@ -95,6 +96,45 @@ class IisClient:
     def headman_data(self, term_hours_id: int) -> dict:
         data = self._request(f"/headman/data?termHoursId={int(term_hours_id)}")
         return data if isinstance(data, dict) else {}
+
+    def lesson_times(self, group: str) -> dict[tuple[str, str, str, int], tuple[str, str]]:
+        """(date, subject, lesson type, subgroup) -> (start, end).
+
+        The headman journal has dates but no clock times, so merge the public
+        group schedule (with its 4-week cycle) into the lessons table.
+        """
+        data = self._request(f"/schedule?studentGroup={urllib.parse.quote(str(group))}")
+        if not isinstance(data, dict):
+            return {}
+        base = date(2026, 8, 31)
+        result: dict[tuple[str, str, str, int], tuple[str, str]] = {}
+        for rows in (data.get("schedules") or {}).values():
+            for row in rows or []:
+                start_raw = str(row.get("startLessonDate") or "")
+                end_raw = str(row.get("endLessonDate") or "")
+                subject = str(row.get("subject") or "").strip()
+                kind = str(row.get("lessonTypeAbbrev") or "").strip()
+                start_time = str(row.get("startLessonTime") or "")
+                end_time = str(row.get("endLessonTime") or "")
+                if not (start_raw and end_raw and subject and kind and start_time):
+                    continue
+                try:
+                    first = datetime.strptime(start_raw, "%d.%m.%Y").date()
+                    last = datetime.strptime(end_raw, "%d.%m.%Y").date()
+                except ValueError:
+                    continue
+                weeks = {int(x) for x in (row.get("weekNumber") or [])}
+                subgroup = int(row.get("numSubgroup") or 0)
+                day = first
+                while day <= last:
+                    cycle = ((day - base).days // 7) % 4 + 1
+                    if not weeks or cycle in weeks:
+                        key = (day.isoformat(), subject.casefold(), kind.casefold(), subgroup)
+                        old = result.get(key)
+                        if not old or start_time < old[0]:
+                            result[key] = (start_time, end_time)
+                    day += timedelta(days=1)
+        return result
 
     def create_omissions(self, lesson_id: int, entries: list[dict]) -> dict:
         """entries: [{"student": 563911, "hours": 2}, ...]"""
