@@ -671,6 +671,24 @@ class Bot:
             keyboard([[("↩️ Отменить", "undo")]]),
         )
 
+    def reset_self(self, tg_id: int) -> None:
+        st = self.student(tg_id)
+        if not st:
+            self.tg.send(tg_id, "Ты не зарегистрирован. Открой /start.")
+            return
+        if self.is_owner(tg_id):
+            self.tg.send(tg_id, "Старосте сброс через команду недоступен — это защита от потери роли.")
+            return
+        fio = self.db.unregister_student(int(st["student_id"]))
+        self.db.set_setting(f"undo:{tg_id}", "")
+        self.db.clear_state(tg_id)
+        self.db.audit(tg_id, "self_unregister", {"student": int(st["student_id"]), "fio": fio})
+        self.tg.send(
+            tg_id,
+            f"Сбросил регистрацию: {fio}.\n"
+            "Теперь /start и выбери правильное ФИО. Отметки под старым ФИО удалены.",
+        )
+
     def reg_fio(self, tg_id: int, text: str) -> None:
         found = self.db.find_student_by_fio(text)
         if not found:
@@ -1843,6 +1861,7 @@ class Bot:
             "/menu": self.main_menu,
             "/dm": self.dm_menu,
             "/friends": self.friends_menu,
+            "/resetme": self.reset_self,
             "/stats": self.stats,
         }
         cmd = text.split()[0].split("@")[0] if text.startswith("/") else ""
@@ -1918,6 +1937,7 @@ class Bot:
             "/regcode — код регистрации на 72 часа (староста)\n"
             "/dm — написать студенту лично (староста)\n"
             "/friends — друзья и заявки\n"
+            "/resetme — я выбрал не своё ФИО, сбросить регистрацию\n"
             "/subgroup — сменить подгруппу\n"
             "/whoami — мой id и роль"
         )
@@ -1953,12 +1973,35 @@ class Bot:
                     self.tg.answer(cb_id, "Этот студент уже зарегистрирован", True)
                     return
                 self.tg.answer(cb_id, "Выбран")
-                self.db.set_state(tg_id, "reg_subgroup", {"student_id": int(st["student_id"])})
+                self.db.set_state(tg_id, "reg_confirm", {"student_id": int(st["student_id"])})
+                self.tg.send(
+                    tg_id,
+                    f"Ты: {st['fio']}\n\nВсё верно?",
+                    keyboard([[("✅ Да, это я", "regyes"), ("❌ Нет", "regno")]]),
+                )
+                return
+            if parts[0] == "regyes":
+                state = self.db.state(tg_id)
+                if not state or state[0] != "reg_confirm":
+                    self.tg.answer(cb_id, "Устарело", True)
+                    return
+                sid = int(state[1].get("student_id") or 0)
+                st = self.db.student_by_id(sid)
+                if not st or not st["active"]:
+                    self.tg.answer(cb_id, "Студент не найден", True)
+                    return
+                self.tg.answer(cb_id, "Да")
+                self.db.set_state(tg_id, "reg_subgroup", {"student_id": sid})
                 self.tg.send(
                     tg_id,
                     f"Ты: {st['fio']}\n\nВыбери подгруппу:",
                     keyboard([[("1", "sub:1"), ("2", "sub:2"), ("не знаю", "sub:0")]]),
                 )
+                return
+            if parts[0] == "regno":
+                self.db.clear_state(tg_id)
+                self.tg.answer(cb_id, "Выбери заново")
+                self.send_picker(tg_id, 0)
                 return
             if parts[0] == "sg":
                 self.tg.answer(cb_id, "Записал")
@@ -2143,6 +2186,7 @@ class Bot:
                 {"command": "regcode", "description": "Код регистрации"},
                 {"command": "dm", "description": "Написать студенту"},
                 {"command": "friends", "description": "Друзья"},
+                {"command": "resetme", "description": "Сбросить неверное ФИО"},
                 {"command": "help", "description": "Помощь"},
             ])
         except RuntimeError as exc:

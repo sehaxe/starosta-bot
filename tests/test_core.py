@@ -111,6 +111,15 @@ class CoreTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(self.db.attendance_for(100)[1]["status"], "absent_respectful")
 
+    def test_unregister_wrong_fio(self):
+        self.db.register(10, 1, 1, "student")
+        self.db.set_attendance(100, 1, "present", "self_dm")
+        fio = self.db.unregister_student(1)
+        self.assertEqual(fio, "Иванов Иван Иванович")
+        self.assertIsNone(self.db.student_by_id(1)["telegram_id"])
+        self.assertNotIn(1, self.db.attendance_for(100))
+        self.assertEqual(self.db.student_by_id(1)["subgroup"], 0)
+
     def test_edit_until_iis_push(self):
         b = Bot(cfg(), self.db)
         self.db.register(10, 1, 1, "student")

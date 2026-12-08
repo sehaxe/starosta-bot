@@ -362,6 +362,24 @@ class Db:
         )
         self.conn.commit()
 
+    def unregister_student(self, student_id: int) -> str:
+        row = self.conn.execute(
+            "SELECT fio FROM students WHERE student_id=?", (student_id,)
+        ).fetchone()
+        fio = str(row["fio"]) if row else ""
+        self.conn.execute(
+            "UPDATE students SET telegram_id=NULL, role='student', subgroup=0 WHERE student_id=?",
+            (student_id,),
+        )
+        self.conn.execute("DELETE FROM attendance WHERE student_id=?", (student_id,))
+        self.conn.execute("DELETE FROM responses WHERE student_id=?", (student_id,))
+        self.conn.execute(
+            "DELETE FROM friendships WHERE requester_id=? OR addressee_id=?",
+            (student_id, student_id),
+        )
+        self.conn.commit()
+        return fio
+
     def roster_for_lesson(self, lesson: sqlite3.Row) -> list[sqlite3.Row]:
         q = "SELECT * FROM students WHERE active=1"
         args: list[Any] = []
