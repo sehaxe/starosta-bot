@@ -488,7 +488,10 @@ class Bot:
         pages = (len(people) + per_page - 1) // per_page
         page = max(0, min(page, pages - 1))
         chunk = people[page * per_page:(page + 1) * per_page]
-        rows = [[(p["fio"], f"freq:{p['student_id']}")] for p in chunk]
+        rows = []
+        for p in chunk:
+            label = p["fio"] if p["telegram_id"] else p["fio"] + " · не в боте"
+            rows.append([(label, f"freq:{p['student_id']}")])
         nav = []
         if page > 0:
             nav.append(("←", f"fapage:{page - 1}"))
@@ -502,19 +505,18 @@ class Bot:
             tg_id,
             f"Кому отправить заявку? Всего в списке: {len(people)}.\n"
             f"Стр. {page + 1}/{pages}: {shown_from}–{shown_to}.\n"
-            "Если человек ещё не в боте, заявка будет ждать его регистрации.",
+            "Заявку можно отправить только тем, кто уже в боте.",
             keyboard(rows),
         )
 
     def friend_request(self, tg_id: int, target_id: int) -> None:
         actor = self.student(tg_id)
         target = self.db.student_by_id(target_id)
-        if not actor or not target or not target["active"]:
-            self.tg.send(tg_id, "Не нашёл студента.")
-            return
         if not target["telegram_id"]:
-            self.db.audit(tg_id, "friend_request_offline", {"target": target_id})
-            self.tg.send(tg_id, f"Заявка сохранена: {target['fio']}. Он увидит её после регистрации в боте.")
+            self.tg.send(
+                tg_id,
+                f"{target['fio']} ещё не в боте. Заявку отправить нельзя — пусть сначала откроет /start.",
+            )
             return
         status = self.db.friend_request(int(actor["student_id"]), target_id)
         if status == "already":

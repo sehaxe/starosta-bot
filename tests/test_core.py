@@ -90,11 +90,10 @@ class CoreTests(unittest.TestCase):
 
     def test_friend_request_offline(self):
         self.db.register(10, 1, 1, "student")
-        self.assertEqual(self.db.friend_request(1, 2), "sent")
-        self.assertEqual(self.db.friend_status(1, 2), "pending")
-        self.db.register(20, 2, 1, "student")
-        self.assertTrue(self.db.friend_accept(1, 2))
-        self.assertTrue(self.db.are_friends(1, 2))
+        b = Bot(cfg(), self.db)
+        b.tg.send = lambda *args, **kwargs: None
+        b.friend_request(10, 2)
+        self.assertIsNone(self.db.friend_status(1, 2))
 
     def test_undo_mark(self):
         self.db.register(10, 1, 1, "student")
