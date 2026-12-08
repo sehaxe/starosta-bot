@@ -122,6 +122,15 @@ class CoreTests(unittest.TestCase):
         self.assertNotIn(1, self.db.attendance_for(100))
         self.assertEqual(self.db.student_by_id(1)["subgroup"], 0)
 
+    def test_self_beats_friend(self):
+        self.db.register(10, 1, 1, "student")
+        self.db.set_attendance(100, 1, "absent_disrespectful", "friend:20")
+        b = Bot(cfg(), self.db)
+        ok, _ = b.self_mark(10, 100, "present", "dm")
+        self.assertTrue(ok)
+        self.assertEqual(self.db.attendance_for(100)[1]["status"], "present")
+        self.assertEqual(self.db.attendance_for(100)[1]["source"], "self_dm")
+
     def test_edit_until_iis_push(self):
         b = Bot(cfg(), self.db)
         self.db.register(10, 1, 1, "student")
