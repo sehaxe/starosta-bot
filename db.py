@@ -355,6 +355,13 @@ class Db:
         ).fetchall()
         return {int(r["student_id"]): r for r in rows}
 
+    def delete_attendance(self, lesson_id: int, student_id: int) -> None:
+        self.conn.execute(
+            "DELETE FROM attendance WHERE lesson_id=? AND student_id=?",
+            (lesson_id, student_id),
+        )
+        self.conn.commit()
+
     def roster_for_lesson(self, lesson: sqlite3.Row) -> list[sqlite3.Row]:
         q = "SELECT * FROM students WHERE active=1"
         args: list[Any] = []

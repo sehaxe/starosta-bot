@@ -88,6 +88,29 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.db.friend_request(1, 2), "already")
         self.assertFalse(self.db.are_friends(1, 3))
 
+    def test_friend_request_offline(self):
+        self.db.register(10, 1, 1, "student")
+        self.assertEqual(self.db.friend_request(1, 2), "sent")
+        self.assertEqual(self.db.friend_status(1, 2), "pending")
+        self.db.register(20, 2, 1, "student")
+        self.assertTrue(self.db.friend_accept(1, 2))
+        self.assertTrue(self.db.are_friends(1, 2))
+
+    def test_undo_mark(self):
+        self.db.register(10, 1, 1, "student")
+        b = Bot(cfg(), self.db)
+        ok, _ = b.self_mark(10, 100, "present", "dm")
+        self.assertTrue(ok)
+        self.assertEqual(self.db.attendance_for(100)[1]["status"], "present")
+        ok, _ = b.undo_last(10)
+        self.assertTrue(ok)
+        self.assertNotIn(1, self.db.attendance_for(100))
+        b.self_mark(10, 100, "absent_respectful", "dm")
+        b.self_mark(10, 100, "present", "dm")
+        ok, _ = b.undo_last(10)
+        self.assertTrue(ok)
+        self.assertEqual(self.db.attendance_for(100)[1]["status"], "absent_respectful")
+
     def test_edit_until_iis_push(self):
         b = Bot(cfg(), self.db)
         self.db.register(10, 1, 1, "student")

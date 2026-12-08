@@ -150,6 +150,12 @@ class Tg:
             params["message_thread_id"] = thread_id
         return self.call("sendMessage", **params)
 
+    def delete(self, chat_id: int, message_id: int) -> None:
+        try:
+            self.call("deleteMessage", chat_id=chat_id, message_id=message_id)
+        except RuntimeError:
+            pass
+
     def answer(self, callback_id: str, text: str = "", alert: bool = False) -> None:
         self.call("answerCallbackQuery", callback_query_id=callback_id,
                   text=text[:200], show_alert=alert)
@@ -438,7 +444,7 @@ class Bot:
             self.tg.send(tg_id, "Сначала регистрация: /start")
             return
         sid = int(st["student_id"])
-        friends = self.db.friends(sid)[:10]
+        friends = self.db.friends(sid)
         incoming = self.db.pending_in(sid)
         outgoing = self.db.pending_out(sid)
         lines = ["👥 Друзья"]
@@ -455,7 +461,7 @@ class Bot:
             lines.append("Мои друзья:")
             for other in friends:
                 lines.append(f"— {other['fio']}")
-                rows.append([(f"Отметить {short(other['fio'])}", f"fmark:{other['student_id']}")])
+                rows.append([(f"Отметить {other['fio']}", f"fmark:{other['student_id']}")])
         else:
             lines.append("Пока никого. Добавь друга по фамилии.")
         if outgoing:
@@ -474,16 +480,15 @@ class Bot:
         blocked |= {int(x["student_id"]) for x in self.db.pending_out(sid)}
         people = [p for p in self.db.roster()
                   if int(p["student_id"]) != sid
-                  and p["telegram_id"]
                   and int(p["student_id"]) not in blocked]
         if not people:
             self.tg.send(tg_id, "Некого добавлять: все уже в друзьях или без бота.")
             return
-        per_page = 10
+        per_page = 15
         pages = (len(people) + per_page - 1) // per_page
         page = max(0, min(page, pages - 1))
         chunk = people[page * per_page:(page + 1) * per_page]
-        rows = [[(short(p["fio"]), f"freq:{p['student_id']}")] for p in chunk]
+        rows = [[(p["fio"], f"freq:{p['student_id']}")] for p in chunk]
         nav = []
         if page > 0:
             nav.append(("←", f"fapage:{page - 1}"))
@@ -491,7 +496,15 @@ class Bot:
         if page + 1 < pages:
             nav.append(("→", f"fapage:{page + 1}"))
         rows.append(nav)
-        self.tg.send(tg_id, "Кому отправить заявку?", keyboard(rows))
+        shown_from = page * per_page + 1
+        shown_to = min(len(people), (page + 1) * per_page)
+        self.tg.send(
+            tg_id,
+            f"Кому отправить заявку? Всего в списке: {len(people)}.\n"
+            f"Стр. {page + 1}/{pages}: {shown_from}–{shown_to}.\n"
+            "Если человек ещё не в боте, заявка будет ждать его регистрации.",
+            keyboard(rows),
+        )
 
     def friend_request(self, tg_id: int, target_id: int) -> None:
         actor = self.student(tg_id)
@@ -500,7 +513,8 @@ class Bot:
             self.tg.send(tg_id, "Не нашёл студента.")
             return
         if not target["telegram_id"]:
-            self.tg.send(tg_id, f"{target['fio']} ещё не зарегистрирован в боте.")
+            self.db.audit(tg_id, "friend_request_offline", {"target": target_id})
+            self.tg.send(tg_id, f"Заявка сохранена: {target['fio']}. Он увидит её после регистрации в боте.")
             return
         status = self.db.friend_request(int(actor["student_id"]), target_id)
         if status == "already":
@@ -575,6 +589,7 @@ class Bot:
         lessons = self.lessons_for_student(target, today_iso(self.cfg.timezone))
         marked = 0
         blocked = 0
+        snapshots: list[dict] = []
         for les in lessons:
             old = self.db.attendance_for(int(les["lesson_id"])).get(target_id)
             if old and (str(old["source"]).startswith("self") or str(old["source"]) == "starosta"):
@@ -583,10 +598,23 @@ class Bot:
             eff = status
             if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
                 eff = "absent_respectful"
-            self.db.set_attendance(int(les["lesson_id"]), target_id, eff, f"friend:{tg_id}")
+            source = f"friend:{tg_id}"
+            self.db.set_attendance(int(les["lesson_id"]), target_id, eff, source)
+            snapshots.append({
+                "lesson_id": int(les["lesson_id"]),
+                "student_id": target_id,
+                "prev": ({"status": str(old["status"]), "source": str(old["source"])} if old else None),
+                "new": {"status": eff, "source": source},
+            })
             marked += 1
         self.db.audit(tg_id, "friend_mark", {"target": target_id, "n": marked})
-        self.tg.send(tg_id, f"{target['fio']}: отмечено {marked} пар." + (f" Уже было: {blocked}." if blocked else ""))
+        if marked:
+            self.save_undo(tg_id, "friend_all", snapshots)
+        self.tg.send(
+            tg_id,
+            f"{target['fio']}: отмечено {marked} пар." + (f" Уже было: {blocked}." if blocked else ""),
+            keyboard([[("↩️ Отменить", "undo")]]) if marked else None,
+        )
         if target["telegram_id"]:
             try:
                 self.tg.send(int(target["telegram_id"]), f"{actor['fio']} отметил тебя как друга. Если ошибка — /me.")
@@ -628,9 +656,20 @@ class Bot:
         eff = status
         if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
             eff = "absent_respectful"
-        self.db.set_attendance(lesson_id, target_id, eff, f"friend:{tg_id}")
+        source = f"friend:{tg_id}"
+        self.db.set_attendance(lesson_id, target_id, eff, source)
+        self.save_undo(tg_id, "friend_single", [{
+            "lesson_id": lesson_id,
+            "student_id": target_id,
+            "prev": ({"status": str(old["status"]), "source": str(old["source"])} if old else None),
+            "new": {"status": eff, "source": source},
+        }])
         self.db.audit(tg_id, "friend_single", {"target": target_id, "lesson": lesson_id})
-        self.tg.send(tg_id, f"Записал: {target['fio']} — {les['subject']} {les['lesson_type']}.")
+        self.tg.send(
+            tg_id,
+            f"Записал: {target['fio']} — {les['subject']} {les['lesson_type']}.",
+            keyboard([[("↩️ Отменить", "undo")]]),
+        )
 
     def reg_fio(self, tg_id: int, text: str) -> None:
         found = self.db.find_student_by_fio(text)
@@ -669,6 +708,12 @@ class Bot:
         self.db.register(tg_id, sid, subgroup, role)
         self.db.clear_state(tg_id)
         self.tg.send(tg_id, self.card(self.db.student_by_id(sid)))
+        pending = self.db.pending_in(sid)
+        if pending:
+            self.tg.send(
+                tg_id,
+                f"У тебя {len(pending)} заявк(и) в друзья. Открой /friends, чтобы принять.",
+            )
         self.main_menu(tg_id)
 
     # ---- IIS sync ---------------------------------------------------------
@@ -845,8 +890,67 @@ class Bot:
         ]
         self.tg.send(tg_id, "\n".join(lines), keyboard(rows))
 
+    # ---- undo -------------------------------------------------------------
+    def save_undo(self, tg_id: int, label: str, entries: list[dict]) -> None:
+        if not entries:
+            return
+        self.db.set_setting(f"undo:{tg_id}", json.dumps({
+            "date": today_iso(self.cfg.timezone),
+            "ts": time.time(),
+            "label": label,
+            "entries": entries,
+        }, ensure_ascii=False))
+
+    def undo_last(self, tg_id: int) -> tuple[bool, str]:
+        raw = self.db.setting(f"undo:{tg_id}")
+        if not raw:
+            return False, "Нечего отменять"
+        try:
+            data = json.loads(raw)
+        except (ValueError, TypeError):
+            self.db.set_setting(f"undo:{tg_id}", "")
+            return False, "Нечего отменять"
+        if str(data.get("date")) != today_iso(self.cfg.timezone):
+            self.db.set_setting(f"undo:{tg_id}", "")
+            return False, "Отмена работает только в день отметки"
+        if time.time() - float(data.get("ts") or 0) > 3600:
+            self.db.set_setting(f"undo:{tg_id}", "")
+            return False, "Прошло больше часа — отменить нельзя"
+        restored = 0
+        blocked = 0
+        for entry in data.get("entries") or []:
+            lid = int(entry.get("lesson_id") or 0)
+            sid = int(entry.get("student_id") or 0)
+            new = entry.get("new") or {}
+            if not lid or not sid:
+                continue
+            cur = self.db.attendance_for(lid).get(sid)
+            if not cur:
+                continue
+            if (str(cur["status"]) != str(new.get("status"))
+                    or str(cur["source"]) != str(new.get("source"))):
+                blocked += 1
+                continue
+            if self.db.already_omitted(lid, sid) or str(cur["source"]) == "starosta":
+                blocked += 1
+                continue
+            prev = entry.get("prev")
+            if prev:
+                self.db.set_attendance(lid, sid, str(prev["status"]), str(prev["source"]))
+            else:
+                self.db.delete_attendance(lid, sid)
+            restored += 1
+        self.db.set_setting(f"undo:{tg_id}", "")
+        self.db.audit(tg_id, "undo", {"restored": restored, "blocked": blocked})
+        if restored and not blocked:
+            return True, f"Отменил: {restored}"
+        if restored:
+            return True, f"Отменил: {restored}, не смог: {blocked}"
+        return False, "Не смог отменить: отметку уже подтвердили"
+
     # ---- student self-marking ---------------------------------------------
-    def self_mark(self, tg_id: int, lesson_id: int, status: str, origin: str = "dm") -> tuple[bool, str]:
+    def self_mark(self, tg_id: int, lesson_id: int, status: str, origin: str = "dm",
+                  snapshots: list[dict] | None = None) -> tuple[bool, str]:
         st = self.student(tg_id)
         if not st:
             return False, "Сначала регистрация: /start"
@@ -864,17 +968,29 @@ class Bot:
                 return False, "Староста уже отметил тебя — напиши ему, если ошибка"
             if self.db.already_omitted(lesson_id, int(st["student_id"])):
                 return False, "Этот пропуск уже отправлен в ИИС — исправляет только староста"
+        eff = status
         if status == "absent_disrespectful" and self.db.active_spravka(int(st["student_id"]), les["date"]):
-            self.db.set_attendance(lesson_id, int(st["student_id"]), "absent_respectful", f"self_{origin}")
-            self.db.note_response(lesson_id, int(st["student_id"]))
-            return True, "У тебя активная справка — поставил уважительный пропуск"
-        self.db.set_attendance(lesson_id, int(st["student_id"]), status, f"self_{origin}")
+            eff = "absent_respectful"
+        source = f"self_{origin}"
+        self.db.set_attendance(lesson_id, int(st["student_id"]), eff, source)
         self.db.note_response(lesson_id, int(st["student_id"]))
+        entry = {
+            "lesson_id": lesson_id,
+            "student_id": int(st["student_id"]),
+            "prev": ({"status": str(old["status"]), "source": str(old["source"])} if old else None),
+            "new": {"status": eff, "source": source},
+        }
+        if snapshots is not None:
+            snapshots.append(entry)
+        else:
+            self.save_undo(tg_id, "self", [entry])
+        if eff == "absent_respectful" and status == "absent_disrespectful":
+            return True, "У тебя активная справка — поставил уважительный пропуск"
         return True, {
             "present": "Записал: ты на паре",
             "absent_respectful": "Записал: нет, уважительная",
             "absent_disrespectful": "Записал: нет, неуважительная",
-        }[status]
+        }[eff]
 
     def self_mark_all(self, tg_id: int, day: str, status: str, origin: str = "dm") -> None:
         st = self.student(tg_id)
@@ -891,12 +1007,13 @@ class Bot:
         marked = 0
         skipped = 0
         errors = []
+        snapshots: list[dict] = []
         for les in lessons:
             att = self.db.attendance_for(int(les["lesson_id"]))
             if int(st["student_id"]) in att:
                 skipped += 1
                 continue
-            ok, msg = self.self_mark(tg_id, int(les["lesson_id"]), status, origin)
+            ok, msg = self.self_mark(tg_id, int(les["lesson_id"]), status, origin, snapshots)
             if ok:
                 marked += 1
             else:
@@ -906,7 +1023,14 @@ class Bot:
             parts.append(f"Уже было отмечено: {skipped}.")
         if errors:
             parts.append("Не вышло:\n" + "\n".join(errors[:5]))
-        self.tg.send(tg_id, "\n".join(parts))
+        if marked:
+            self.save_undo(tg_id, "self_all", snapshots)
+            self.tg.send(
+                tg_id, "\n".join(parts),
+                keyboard([[("↩️ Отменить", "undo")]]),
+            )
+        else:
+            self.tg.send(tg_id, "\n".join(parts))
 
     def peer_mark(self, tg_id: int, target_id: int, day: str, status: str) -> None:
         actor = self.student(tg_id)
@@ -926,6 +1050,7 @@ class Bot:
             return
         marked = 0
         blocked = 0
+        snapshots: list[dict] = []
         for les in lessons:
             old = self.db.attendance_for(int(les["lesson_id"])).get(target_id)
             if old and (str(old["source"]).startswith("self") or str(old["source"]) == "starosta"):
@@ -934,10 +1059,23 @@ class Bot:
             eff = status
             if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
                 eff = "absent_respectful"
-            self.db.set_attendance(int(les["lesson_id"]), target_id, eff, f"peer:{tg_id}")
+            source = f"peer:{tg_id}"
+            self.db.set_attendance(int(les["lesson_id"]), target_id, eff, source)
+            snapshots.append({
+                "lesson_id": int(les["lesson_id"]),
+                "student_id": target_id,
+                "prev": ({"status": str(old["status"]), "source": str(old["source"])} if old else None),
+                "new": {"status": eff, "source": source},
+            })
             marked += 1
         self.db.audit(tg_id, "peer_mark", {"target": target_id, "status": status, "n": marked})
-        self.tg.send(tg_id, f"Отметил {target['fio']}: {marked} пар.")
+        if marked:
+            self.save_undo(tg_id, "peer_all", snapshots)
+        self.tg.send(
+            tg_id,
+            f"Отметил {target['fio']}: {marked} пар.",
+            keyboard([[("↩️ Отменить", "undo")]]) if marked else None,
+        )
         if blocked:
             self.tg.send(tg_id, f"Не трогал уже подтверждённые: {blocked}.")
         target_tg = int(target["telegram_id"] or 0)
@@ -990,9 +1128,20 @@ class Bot:
         eff = status
         if status == "absent_disrespectful" and self.db.active_spravka(target_id, les["date"]):
             eff = "absent_respectful"
-        self.db.set_attendance(lesson_id, target_id, eff, f"peer:{tg_id}")
+        source = f"peer:{tg_id}"
+        self.db.set_attendance(lesson_id, target_id, eff, source)
+        self.save_undo(tg_id, "peer_single", [{
+            "lesson_id": lesson_id,
+            "student_id": target_id,
+            "prev": ({"status": str(old["status"]), "source": str(old["source"])} if old else None),
+            "new": {"status": eff, "source": source},
+        }])
         self.db.audit(tg_id, "peer_single", {"target": target_id, "lesson": lesson_id, "status": eff})
-        self.tg.send(tg_id, f"Записал: {target['fio']} — {les['subject']} {les['lesson_type']}.")
+        self.tg.send(
+            tg_id,
+            f"Записал: {target['fio']} — {les['subject']} {les['lesson_type']}.",
+            keyboard([[("↩️ Отменить", "undo")]]),
+        )
 
     def me(self, tg_id: int, day: str | None = None, detail: bool = False) -> None:
         st = self.student(tg_id)
@@ -1782,6 +1931,8 @@ class Bot:
         msg_obj = cb.get("message") or {}
         chat_obj = msg_obj.get("chat") or {}
         origin = "group" if chat_obj.get("type") in {"group", "supergroup"} else "dm"
+        msg_chat_id = int(chat_obj.get("id") or 0)
+        msg_id = int(msg_obj.get("message_id") or 0)
         try:
             if parts[0] == "noop":
                 self.tg.answer(cb_id, "")
@@ -1822,6 +1973,11 @@ class Bot:
                     "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
                 }[parts[2]], origin)
                 self.tg.answer(cb_id, msg, not ok)
+                if ok:
+                    self.tg.send(
+                        tg_id, msg,
+                        keyboard([[("↩️ Отменить", "undo")]]),
+                    )
                 return
             if parts[0] == "all":
                 if not self.student(tg_id):
@@ -1902,6 +2058,12 @@ class Bot:
                 self.friend_single(tg_id, int(parts[1]), int(parts[2]), {
                     "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
                 }[parts[3]])
+                return
+            if parts[0] == "undo":
+                ok, msg = self.undo_last(tg_id)
+                self.tg.answer(cb_id, msg, not ok)
+                if ok and msg_chat_id and msg_id:
+                    self.tg.delete(msg_chat_id, msg_id)
                 return
             if not self.is_owner(tg_id):
                 self.tg.answer(cb_id, "Только староста", True)
