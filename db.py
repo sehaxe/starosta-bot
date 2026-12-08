@@ -526,6 +526,15 @@ class Db:
         self.conn.commit()
         return cur.rowcount > 0
 
+    def friend_remove(self, a: int, b: int) -> bool:
+        cur = self.conn.execute(
+            "DELETE FROM friendships WHERE "
+            "(requester_id=? AND addressee_id=?) OR (requester_id=? AND addressee_id=?)",
+            (a, b, b, a),
+        )
+        self.conn.commit()
+        return cur.rowcount > 0
+
     def friends(self, student_id: int) -> list[sqlite3.Row]:
         return list(self.conn.execute(
             "SELECT s.* FROM friendships f "

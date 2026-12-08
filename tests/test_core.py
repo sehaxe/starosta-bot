@@ -87,6 +87,9 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(len(self.db.friends(1)), 1)
         self.assertEqual(self.db.friend_request(1, 2), "already")
         self.assertFalse(self.db.are_friends(1, 3))
+        self.assertTrue(self.db.friend_remove(1, 2))
+        self.assertFalse(self.db.are_friends(1, 2))
+        self.assertFalse(self.db.friend_remove(1, 2))
 
     def test_friend_request_offline(self):
         self.db.register(10, 1, 1, "student")

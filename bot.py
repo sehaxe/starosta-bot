@@ -461,7 +461,10 @@ class Bot:
             lines.append("Мои друзья:")
             for other in friends:
                 lines.append(f"— {other['fio']}")
-                rows.append([(f"Отметить {other['fio']}", f"fmark:{other['student_id']}")])
+                rows.append([
+                    ("Отметить", f"fmark:{other['student_id']}"),
+                    ("Удалить", f"fdel:{other['student_id']}"),
+                ])
         else:
             lines.append("Пока никого. Добавь друга по фамилии.")
         if outgoing:
@@ -559,6 +562,38 @@ class Bot:
             return
         self.db.friend_decline(requester_id, int(st["student_id"]))
         self.tg.send(tg_id, "Заявка отклонена.")
+
+    def friend_remove_prompt(self, tg_id: int, target_id: int) -> None:
+        actor = self.student(tg_id)
+        target = self.db.student_by_id(target_id)
+        if not actor or not target or not self.db.are_friends(int(actor["student_id"]), target_id):
+            self.tg.send(tg_id, "Это не друг.")
+            return
+        self.tg.send(
+            tg_id,
+            f"Удалить {target['fio']} из друзей?",
+            keyboard([[("Да, удалить", f"fdel2:{target_id}"), ("Отмена", "noop")]]),
+        )
+
+    def friend_remove(self, tg_id: int, target_id: int) -> None:
+        actor = self.student(tg_id)
+        target = self.db.student_by_id(target_id)
+        if not actor or not target:
+            self.tg.send(tg_id, "Не нашёл студента.")
+            return
+        if not self.db.friend_remove(int(actor["student_id"]), target_id):
+            self.tg.send(tg_id, "Это не друг.")
+            return
+        self.db.audit(tg_id, "friend_remove", {"target": target_id})
+        self.tg.send(tg_id, f"Удалил из друзей: {target['fio']}.")
+        if target["telegram_id"] and int(target["telegram_id"]) != tg_id:
+            try:
+                self.tg.send(
+                    int(target["telegram_id"]),
+                    f"{actor['fio']} удалил тебя из друзей.",
+                )
+            except RuntimeError:
+                pass
 
     def friend_mark_menu(self, tg_id: int, target_id: int) -> None:
         actor = self.student(tg_id)
@@ -2083,6 +2118,14 @@ class Bot:
             if parts[0] == "fdec":
                 self.tg.answer(cb_id, "Отклонено")
                 self.friend_decline(tg_id, int(parts[1]))
+                return
+            if parts[0] == "fdel":
+                self.tg.answer(cb_id, "")
+                self.friend_remove_prompt(tg_id, int(parts[1]))
+                return
+            if parts[0] == "fdel2":
+                self.tg.answer(cb_id, "Удаляю")
+                self.friend_remove(tg_id, int(parts[1]))
                 return
             if parts[0] == "fmark":
                 self.tg.answer(cb_id, "")
