@@ -121,8 +121,11 @@ class Db:
     def __init__(self, path: Path | str = DB_PATH) -> None:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path, check_same_thread=False)
+        self.conn = sqlite3.connect(self.path, timeout=30, check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=FULL")
         self.conn.executescript(SCHEMA)
         cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(lessons)")}
         if "topic" not in cols:
@@ -131,6 +134,14 @@ class Db:
 
     def close(self) -> None:
         self.conn.close()
+
+    def backup(self, target: Path) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        dst = sqlite3.connect(target)
+        try:
+            self.conn.backup(dst)
+        finally:
+            dst.close()
 
     # ---- settings / state -------------------------------------------------
     def setting(self, key: str, default: str = "") -> str:

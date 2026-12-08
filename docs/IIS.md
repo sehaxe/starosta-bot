@@ -33,6 +33,8 @@ Content-Type: application/json
 
 Captured from the web cabinet on 08.12.2026. IIS has no `respectful` field in this request; only hours and lesson id. The bot therefore stores the reason locally.
 
+Once an omission is written, the bot has no endpoint to remove it. IIS itself does not expose a delete in the cabinet: removing a pushed omission requires the dean's office. The cabinet also appears to have its own time window for editing; the API returns an error after it closes. Treat every push as irreversible.
+
 Before writing, the bot re-reads `/headman/data` and skips any `lessonRecords[lessonId]` that is already non-null.
 
 ## Write topic

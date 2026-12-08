@@ -81,7 +81,7 @@ class Config:
             iis_password=env("IIS_PASSWORD"),
             iis_write=env("IIS_WRITE", "0").strip() in {"1", "true", "yes"},
             daily_hour=int(env("DAILY_HOUR", "8") or 8),
-            daily_minute=int(env("DAILY_MINUTE", "0") or 0),
+            daily_minute=int(env("DAILY_MINUTE", "10") or 10),
             remind_hour=int(env("REMIND_HOUR", "18") or 18),
             nudge_hour=int(env("NUDGE_HOUR", "13") or 13),
             nudge_max=int(env("NUDGE_MAX", "4") or 4),
@@ -724,6 +724,7 @@ class Bot:
         lessons = self.db.lessons_on(now.date().isoformat())
         if not lessons:
             return
+        sent_group = False
         if self.cfg.group_chat_id:
             header = f"{now.strftime('%d.%m.%Y')} — пары группы {self.cfg.group_name}:"
             text, rows = self.schedule_text(None, lessons, header)
@@ -732,30 +733,29 @@ class Bot:
                 for les in lessons:
                     for st in self.db.roster_for_lesson(les):
                         self.db.note_prompt(int(les["lesson_id"]), int(st["student_id"]))
+                sent_group = True
             except RuntimeError as exc:
                 LOG.warning("daily group send failed: %s", exc)
-                return
-        else:
-            sent = 0
-            for st in self.db.roster():
-                if not st["telegram_id"]:
-                    continue
-                own = self.lessons_for_student(st, now.date().isoformat())
-                if not own:
-                    continue
-                text, rows = self.schedule_text(
-                    st, own,
-                    f"Доброе утро. Пары на {now.strftime('%d.%m.%Y')}:",
-                )
-                try:
-                    self.tg.send(int(st["telegram_id"]), text, keyboard(rows))
-                    for les in own:
-                        self.db.note_prompt(int(les["lesson_id"]), int(st["student_id"]))
-                    sent += 1
-                except RuntimeError as exc:
-                    LOG.warning("daily dm %s: %s", st["student_id"], exc)
-            if not sent:
-                return
+        sent_dm = 0
+        for st in self.db.roster():
+            if not st["telegram_id"]:
+                continue
+            own = self.lessons_for_student(st, now.date().isoformat())
+            if not own:
+                continue
+            text, rows = self.schedule_text(
+                st, own,
+                f"Доброе утро. Пары на {now.strftime('%d.%m.%Y')}:",
+            )
+            try:
+                self.tg.send(int(st["telegram_id"]), text, keyboard(rows))
+                for les in own:
+                    self.db.note_prompt(int(les["lesson_id"]), int(st["student_id"]))
+                sent_dm += 1
+            except RuntimeError as exc:
+                LOG.warning("daily dm %s: %s", st["student_id"], exc)
+        if not sent_group and not sent_dm:
+            return
         self.db.set_setting("last_daily", key)
 
     def maybe_remind(self) -> None:
@@ -829,6 +829,18 @@ class Bot:
             )
         if targets:
             self.db.set_setting("last_nudge", key)
+
+    def maybe_backup(self) -> None:
+        day = datetime.now(self.tz).date().isoformat()
+        if self.db.setting("last_backup") == day:
+            return
+        target = ROOT / "data" / "backups" / f"{day}.sqlite3"
+        try:
+            self.db.backup(target)
+            self.db.set_setting("last_backup", day)
+            LOG.info("backup %s", target)
+        except OSError as exc:
+            LOG.warning("backup failed: %s", exc)
 
     def maybe_end(self) -> None:
         if not self.cfg.owner_id:
@@ -932,6 +944,11 @@ class Bot:
             lines.append("Уже стоит пропуск в ИИС (пропущу): " + ", ".join(skipped))
         if not self.cfg.iis_write:
             lines.append("\nРежим IIS_WRITE=0: запись не отправится.")
+        else:
+            lines.append(
+                "\n⚠️ Убрать пропуск из ИИС нельзя — только через деканат.\n"
+                "Проверь список до отправки. Если ИИС уже закрыла редактирование, запись не пройдёт."
+            )
         rows = []
         if entries and self.cfg.iis_write:
             rows.append([("Подтвердить запись", f"confirm_write:{lesson_id}")])
@@ -968,7 +985,7 @@ class Bot:
         if not entries:
             self.tg.send(tg_id, "Нечего выставлять.")
             return
-        self.tg.send(tg_id, f"Выставляю в ИИС: {len(entries)} пропуск(ов)…")
+        self.tg.send(tg_id, f"Выставляю в ИИС: {len(entries)} пропуск(ов)… Отменить в ИИС нельзя.")
         try:
             client = self.iis()
             data = client.headman_data(int(les["term_hours_id"]))
@@ -1457,6 +1474,7 @@ class Bot:
         self.maybe_daily()
         self.maybe_remind()
         self.maybe_nudge()
+        self.maybe_backup()
         self.maybe_end()
         while True:
             try:
@@ -1478,6 +1496,7 @@ class Bot:
                 self.maybe_daily()
                 self.maybe_remind()
                 self.maybe_nudge()
+                self.maybe_backup()
                 self.maybe_end()
             except Exception as exc:  # noqa: BLE001
                 LOG.exception("daily failed: %s", exc)
