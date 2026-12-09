@@ -1357,6 +1357,8 @@ class Bot:
         for st in self.db.roster():
             if not st["telegram_id"]:
                 continue
+            if self.db.active_spravka(int(st["student_id"]), now.date().isoformat()):
+                continue
             own = self.lessons_for_student(st, now.date().isoformat())
             if not own:
                 continue
@@ -1386,6 +1388,8 @@ class Bot:
         day = now.date().isoformat()
         for st in self.db.roster():
             if not st["telegram_id"]:
+                continue
+            if self.db.active_spravka(int(st["student_id"]), day):
                 continue
             lessons = self.lessons_for_student(st, day)
             att = {int(l["lesson_id"]): self.db.attendance_for(int(l["lesson_id"])) for l in lessons}
@@ -1419,6 +1423,8 @@ class Bot:
         targets = []
         for st in self.db.roster():
             if not st["telegram_id"] or int(st["telegram_id"]) == self.cfg.owner_id:
+                continue
+            if self.db.active_spravka(int(st["student_id"]), day):
                 continue
             lessons = self.lessons_for_student(st, day)
             if not lessons:
@@ -1652,15 +1658,23 @@ class Bot:
     def spravka_cmd(self, tg_id: int, text: str) -> None:
         st = self.student(tg_id)
         if not self.is_owner(tg_id):
-            if st:
-                rows = self.db.spravki(int(st["student_id"]))
-                if not rows:
-                    self.tg.send(tg_id, "Справок нет.")
-                    return
-                self.tg.send(tg_id, "\n".join(
-                    f"{r['date_from']} — {r['date_to']}: {r['note'] or 'справка'}"
-                    for r in rows
-                ))
+            if not st:
+                self.tg.send(tg_id, "Сначала регистрация: /start")
+                return
+            rows = self.db.spravki(int(st["student_id"]))
+            body = ["Пришли фото справки — сохраню и не буду писать тебе в эти дни."]
+            rows = [r for r in rows if str(r["date_to"]) >= today_iso(self.cfg.timezone)]
+            if rows:
+                body.append("")
+                body.append("Действующие:")
+                for r in rows:
+                    mark = " · фото" if r["photo_file_id"] else ""
+                    body.append(f"— с {r['date_from']} по {r['date_to']}{mark}")
+                btns = [[(f"🗑 Удалить {r['date_from'][8:]}.{r['date_from'][5:7]}–{r['date_to'][8:]}.{r['date_to'][5:7]}",
+                          f"sdel:{r['id']}")] for r in rows]
+            else:
+                btns = []
+            self.tg.send(tg_id, "\n".join(body), keyboard(btns) if btns else None)
             return
         parts = text.split()
         if len(parts) >= 4:
@@ -1672,6 +1686,76 @@ class Bot:
         self.db.set_state(tg_id, "spravka_fio")
         self.tg.send(tg_id, "ФИО студента для справки:")
 
+    def spravka_photo(self, tg_id: int, file_id: str, message_id: int) -> None:
+        st = self.student(tg_id)
+        if not st:
+            self.tg.send(tg_id, "Сначала регистрация: /start")
+            return
+        self.db.set_state(tg_id, "spravka_dates", {
+            "photo_file_id": file_id,
+            "photo_message_id": message_id,
+        })
+        self.tg.send(
+            tg_id,
+            "Фото получил. С какого по какое число?\n"
+            "Напиши двумя датами: 12.12.2026 15.12.2026\n"
+            "Одна дата — считаю, что справка на один день.",
+        )
+
+    @staticmethod
+    def parse_dates(text: str) -> list[str]:
+        found = re.findall(r"\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2}", text)
+        out = []
+        for token in found:
+            parsed = parse_day(token)
+            if parsed and parsed not in out:
+                out.append(parsed)
+        return out
+
+    def spravka_save_own(self, tg_id: int, text: str) -> None:
+        st = self.student(tg_id)
+        state = self.db.state(tg_id)
+        if not st or not state or state[0] != "spravka_dates":
+            self.tg.send(tg_id, "Начни заново: /spravka")
+            return
+        dates = self.parse_dates(text)
+        if not dates:
+            self.tg.send(tg_id, "Даты не понял. Напиши так: 12.12.2026 15.12.2026")
+            return
+        a, b = dates[0], dates[-1]
+        if a > b:
+            a, b = b, a
+        file_id = str(state[1].get("photo_file_id") or "")
+        msg_id = int(state[1].get("photo_message_id") or 0)
+        self.db.add_spravka(int(st["student_id"]), a, b, "", file_id)
+        fixed = self.db.apply_spravka(int(st["student_id"]), a, b)
+        self.db.clear_state(tg_id)
+        self.db.audit(tg_id, "spravka_self", {"from": a, "to": b})
+        self.tg.send(
+            tg_id,
+            f"Записал: справка с {a} по {b}.\n"
+            "В эти дни не пишу тебе напоминания про пары и отметки, "
+            "а пропуски в этом периоде считаются уважительными."
+            + (f"\nУже стоявшие неуважительные перевёл в уважительные: {fixed}." if fixed else ""),
+        )
+        if self.cfg.owner_id and msg_id:
+            try:
+                self.tg.call("copyMessage", chat_id=self.cfg.owner_id,
+                             from_chat_id=tg_id, message_id=msg_id)
+                self.tg.send(self.cfg.owner_id, f"Справка: {st['fio']}, с {a} по {b}.")
+            except RuntimeError as exc:
+                LOG.warning("copy spravka to owner: %s", exc)
+
+    def spravka_delete(self, tg_id: int, record_id: int) -> None:
+        st = self.student(tg_id)
+        if not st:
+            return
+        if self.is_owner(tg_id):
+            ok = self.db.delete_spravka(record_id)
+        else:
+            ok = self.db.delete_spravka(record_id, int(st["student_id"]))
+        self.tg.send(tg_id, "Удалил справку." if ok else "Справка не найдена.")
+
     def add_spravka(self, tg_id: int, fio: str, date_from: str, date_to: str) -> None:
         st = self.db.find_student_by_fio(fio)
         if not st:
@@ -1682,8 +1766,13 @@ class Bot:
             self.tg.send(tg_id, "Даты не понял. Формат: 01.12.2026 10.12.2026")
             return
         self.db.add_spravka(int(st["student_id"]), a, b, "")
+        fixed = self.db.apply_spravka(int(st["student_id"]), a, b)
         self.db.audit(tg_id, "spravka", {"student": int(st["student_id"]), "from": a, "to": b})
-        self.tg.send(tg_id, f"Справка: {st['fio']} с {a} по {b}. Пропуски в этом периоде будут уважительными.")
+        self.tg.send(
+            tg_id,
+            f"Справка: {st['fio']} с {a} по {b}. Пропуски в этом периоде будут уважительными."
+            + (f"\nПеревёл неуважительных в уважительные: {fixed}." if fixed else ""),
+        )
 
     def spravka_list(self, tg_id: int) -> None:
         if not self.require_owner(tg_id):
@@ -1692,9 +1781,15 @@ class Bot:
         if not rows:
             self.tg.send(tg_id, "Справок нет.")
             return
-        self.tg.send(tg_id, "\n".join(
-            f"{r['fio']}: {r['date_from']} — {r['date_to']}" for r in rows
-        ))
+        day = today_iso(self.cfg.timezone)
+        lines = []
+        btns = []
+        for r in rows:
+            live = " · действует" if str(r["date_from"]) <= day <= str(r["date_to"]) else ""
+            photo = " · фото" if r["photo_file_id"] else ""
+            lines.append(f"{r['fio']}: {r['date_from']} — {r['date_to']}{photo}{live}")
+            btns.append([(f"🗑 {short(str(r['fio']))} {r['date_from']}–{r['date_to']}", f"sdel:{r['id']}")])
+        self.tg.send(tg_id, "\n".join(lines), keyboard(btns))
 
     @staticmethod
     def fmt_sec(value) -> str:
@@ -1880,6 +1975,9 @@ class Bot:
             self.db.set_state(tg_id, "spravka_from", {"student_id": int(st["student_id"])})
             self.tg.send(tg_id, "С какой даты? ДД.ММ.ГГГГ")
             return True
+        if name == "spravka_dates":
+            self.spravka_save_own(tg_id, text)
+            return True
         if name == "spravka_from":
             d = parse_day(text)
             if not d:
@@ -1909,6 +2007,13 @@ class Bot:
         chat_id = int(chat.get("id") or 0)
         tg_id = int((msg.get("from") or {}).get("id") or 0)
         if not tg_id or not chat_id:
+            return
+        photos = msg.get("photo") or []
+        document = msg.get("document") or {}
+        if chat_id == tg_id and (photos or document.get("file_id")):
+            if self.student(tg_id):
+                file_id = str(photos[-1]["file_id"]) if photos else str(document["file_id"])
+                self.spravka_photo(tg_id, file_id, int(msg.get("message_id") or 0))
             return
         text = (msg.get("text") or "").strip()
         aliases = {
@@ -2010,7 +2115,7 @@ class Bot:
             "/me — отметить себя на сегодняшних парах\n"
             "/today — пары и сводка (староста)\n"
             "/sync — обновить ИИС (староста)\n"
-            "/spravka — добавить/посмотреть справку\n"
+            "/spravka — справка: пришли фото и даты, в эти дни бот не пишет\n"
             "/spravki — все справки (староста)\n"
             "/stats — статистика и лидерборд (староста)\n"
             "/topics — темы занятий на сегодня (староста)\n"
@@ -2157,6 +2262,10 @@ class Bot:
             if parts[0] == "facc":
                 self.tg.answer(cb_id, "Принято")
                 self.friend_accept(tg_id, int(parts[1]))
+                return
+            if parts[0] == "sdel":
+                self.tg.answer(cb_id, "Удаляю")
+                self.spravka_delete(tg_id, int(parts[1]))
                 return
             if parts[0] == "fdec":
                 self.tg.answer(cb_id, "Отклонено")

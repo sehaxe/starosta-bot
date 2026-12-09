@@ -63,12 +63,13 @@ CREATE TABLE IF NOT EXISTS iis_omissions (
 );
 
 CREATE TABLE IF NOT EXISTS spravki (
-    id         INTEGER PRIMARY KEY,
-    student_id INTEGER NOT NULL,
-    date_from  TEXT NOT NULL,
-    date_to    TEXT NOT NULL,
-    note       TEXT NOT NULL DEFAULT '',
-    created_at TEXT NOT NULL
+    id            INTEGER PRIMARY KEY,
+    student_id    INTEGER NOT NULL,
+    date_from     TEXT NOT NULL,
+    date_to       TEXT NOT NULL,
+    note          TEXT NOT NULL DEFAULT '',
+    photo_file_id TEXT NOT NULL DEFAULT '',
+    created_at    TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS states (
@@ -145,6 +146,9 @@ class Db:
             self.conn.execute("ALTER TABLE lessons ADD COLUMN start_time TEXT NOT NULL DEFAULT ''")
         if "end_time" not in cols:
             self.conn.execute("ALTER TABLE lessons ADD COLUMN end_time TEXT NOT NULL DEFAULT ''")
+        scol = {r["name"] for r in self.conn.execute("PRAGMA table_info(spravki)")}
+        if "photo_file_id" not in scol:
+            self.conn.execute("ALTER TABLE spravki ADD COLUMN photo_file_id TEXT NOT NULL DEFAULT ''")
         self.conn.commit()
 
     def close(self) -> None:
@@ -412,18 +416,47 @@ class Db:
         return len(student_ids)
 
     # ---- spravki ----------------------------------------------------------
-    def add_spravka(self, student_id: int, date_from: str, date_to: str, note: str = "") -> None:
+    def add_spravka(self, student_id: int, date_from: str, date_to: str, note: str = "",
+                    photo_file_id: str = "") -> None:
         self.conn.execute(
-            "INSERT INTO spravki(student_id,date_from,date_to,note,created_at) VALUES(?,?,?,?,?)",
-            (student_id, date_from, date_to, note, now()),
+            "INSERT INTO spravki(student_id,date_from,date_to,note,photo_file_id,created_at) "
+            "VALUES(?,?,?,?,?,?)",
+            (student_id, date_from, date_to, note, photo_file_id, now()),
         )
         self.conn.commit()
+
+    def apply_spravka(self, student_id: int, date_from: str, date_to: str) -> int:
+        """Пропуски внутри периода справки становятся уважительными."""
+        rows = self.conn.execute(
+            "SELECT a.lesson_id FROM attendance a JOIN lessons l ON l.lesson_id=a.lesson_id "
+            "WHERE a.student_id=? AND a.status='absent_disrespectful' "
+            "AND l.date BETWEEN ? AND ?",
+            (student_id, date_from, date_to),
+        ).fetchall()
+        changed = 0
+        for row in rows:
+            lid = int(row["lesson_id"])
+            if self.already_omitted(lid, student_id):
+                continue
+            self.set_attendance(lid, student_id, "absent_respectful", "spravka")
+            changed += 1
+        return changed
 
     def active_spravka(self, student_id: int, day: str) -> bool:
         return self.conn.execute(
             "SELECT 1 FROM spravki WHERE student_id=? AND date_from<=? AND date_to>=? LIMIT 1",
             (student_id, day, day),
         ).fetchone() is not None
+
+    def delete_spravka(self, record_id: int, student_id: int | None = None) -> bool:
+        if student_id:
+            cur = self.conn.execute(
+                "DELETE FROM spravki WHERE id=? AND student_id=?", (record_id, student_id)
+            )
+        else:
+            cur = self.conn.execute("DELETE FROM spravki WHERE id=?", (record_id,))
+        self.conn.commit()
+        return cur.rowcount > 0
 
     def spravki(self, student_id: int | None = None) -> list[sqlite3.Row]:
         if student_id:

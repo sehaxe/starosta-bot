@@ -122,6 +122,25 @@ class CoreTests(unittest.TestCase):
         self.assertNotIn(1, self.db.attendance_for(100))
         self.assertEqual(self.db.student_by_id(1)["subgroup"], 0)
 
+    def test_spravka_photo_and_suppression(self):
+        self.db.register(10, 1, 1, "student")
+        self.db.add_spravka(1, "2026-01-05", "2026-01-06", "", "FILE_ID")
+        row = self.db.spravki(1)[0]
+        self.assertEqual(row["photo_file_id"], "FILE_ID")
+        self.assertTrue(self.db.active_spravka(1, "2026-01-05"))
+        self.assertFalse(self.db.active_spravka(1, "2026-01-07"))
+        self.db.set_attendance(100, 1, "absent_disrespectful", "self_dm")
+        changed = self.db.apply_spravka(1, date.today().isoformat(), date.today().isoformat())
+        self.assertEqual(changed, 1)
+        self.assertEqual(self.db.attendance_for(100)[1]["status"], "absent_respectful")
+        self.assertTrue(self.db.delete_spravka(int(row["id"]), 1))
+
+    def test_parse_dates(self):
+        b = Bot(cfg(), self.db)
+        self.assertEqual(b.parse_dates("12.12.2026 15.12.2026"), ["2026-12-12", "2026-12-15"])
+        self.assertEqual(b.parse_dates("одна 12.12.2026"), ["2026-12-12"])
+        self.assertEqual(b.parse_dates("нет дат"), [])
+
     def test_self_beats_friend(self):
         self.db.register(10, 1, 1, "student")
         self.db.set_attendance(100, 1, "absent_disrespectful", "friend:20")
