@@ -8,6 +8,13 @@
 from __future__ import annotations
 
 import hashlib
+import random
+import threading
+
+_bags: dict[tuple[str, str], list[str]] = {}
+_cycles: dict[tuple[str, str], int] = {}
+_last: dict[tuple[str, str], str] = {}
+_lock = threading.Lock()
 
 MORNING_TAIL = [
     "Отметься до 13:00 — и я не приду. 🐾",
@@ -68,8 +75,37 @@ UNKNOWN = [
 ]
 
 
-def pick(bucket: str, seed: str, options: list[str]) -> str:
+def pick(bucket: str, who: str, options: list[str]) -> str:
+    """Честный рандом: мешок перемешивается, варианты выпадают по одному,
+    пока не кончатся, и только потом мешок набирается заново.
+
+    Как в Тетрисе и Spotify: без повторов подряд, но и не жёсткий цикл.
+    Мешок свой на каждую пару «повод + человек», поэтому у людей фразы
+    не синхронизированы. Порядок воспроизводим: перемешивание засеяно
+    sha1(повод + человек + номер круга).
+    """
     if not options:
         return ""
-    digest = hashlib.sha1(f"{bucket}|{seed}".encode("utf-8")).hexdigest()
-    return options[int(digest, 16) % len(options)]
+    key = (bucket, str(who))
+    with _lock:
+        bag = _bags.get(key)
+        if not bag:
+            cycle = _cycles.get(key, 0) + 1
+            _cycles[key] = cycle
+            seed = int(hashlib.sha1(f"{bucket}|{who}|{cycle}".encode("utf-8")).hexdigest(), 16)
+            bag = list(options)
+            random.Random(seed).shuffle(bag)
+            previous = _last.get(key)
+            if previous and len(bag) > 1 and bag[-1] == previous:
+                bag[-1], bag[-2] = bag[-2], bag[-1]
+            _bags[key] = bag
+        choice = bag.pop()
+        _last[key] = choice
+        return choice
+
+
+def reset_bags() -> None:
+    with _lock:
+        _bags.clear()
+        _cycles.clear()
+        _last.clear()

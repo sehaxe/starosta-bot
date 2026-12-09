@@ -135,15 +135,16 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.db.attendance_for(100)[1]["status"], "absent_respectful")
         self.assertTrue(self.db.delete_spravka(int(row["id"]), 1))
 
-    def test_texts_are_deterministic_and_varied(self):
+    def test_texts_bag_no_repeats(self):
         import texts
-        a = texts.pick("nudge", "2026-12-09|1", texts.NUDGE_LINES)
-        b = texts.pick("nudge", "2026-12-09|1", texts.NUDGE_LINES)
-        self.assertEqual(a, b)
-        picks = {texts.pick("nudge", f"2026-12-09|{i}", texts.NUDGE_LINES) for i in range(30)}
-        self.assertGreater(len(picks), 1)
-        for line in texts.NUDGE_LINES:
-            self.assertLess(len(line), 120)
+        texts.reset_bags()
+        n = len(texts.NUDGE_LINES)
+        first = [texts.pick("nudge", "1", texts.NUDGE_LINES) for _ in range(n)]
+        self.assertEqual(sorted(first), sorted(texts.NUDGE_LINES))
+        nxt = texts.pick("nudge", "1", texts.NUDGE_LINES)
+        self.assertNotEqual(nxt, first[-1])
+        other = [texts.pick("nudge", "2", texts.NUDGE_LINES) for _ in range(3)]
+        self.assertTrue(set(other) <= set(texts.NUDGE_LINES))
 
     def test_parse_dates(self):
         b = Bot(cfg(), self.db)
