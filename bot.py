@@ -29,6 +29,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from db import Db, normalize_fio
+import texts
 from iis import IisAuthError, IisClient, IisError
 
 ROOT = Path(__file__).resolve().parent
@@ -777,6 +778,7 @@ class Bot:
         self.db.register(tg_id, sid, subgroup, role)
         self.db.clear_state(tg_id)
         self.tg.send(tg_id, self.card(self.db.student_by_id(sid)))
+        self.tg.send(tg_id, texts.pick("welcome", str(sid), texts.WELCOME))
         pending = self.db.pending_in(sid)
         if pending:
             self.tg.send(
@@ -1027,7 +1029,7 @@ class Bot:
         self.db.set_setting(f"undo:{tg_id}", "")
         self.db.audit(tg_id, "undo", {"restored": restored, "blocked": blocked})
         if restored and not blocked:
-            return True, f"Отменил: {restored}"
+            return True, texts.pick("undo", f"{today_iso(self.cfg.timezone)}|{tg_id}", texts.UNDO)
         if restored:
             return True, f"Отменил: {restored}, не смог: {blocked}"
         return False, "Не смог отменить: отметку уже подтвердили"
@@ -1076,11 +1078,9 @@ class Bot:
             self.save_undo(tg_id, "self", [entry])
         if eff == "absent_respectful" and status == "absent_disrespectful":
             return True, "У тебя активная справка — поставил уважительный пропуск"
-        return True, {
-            "present": "Записал: ты на паре",
-            "absent_respectful": "Записал: нет, уважительная",
-            "absent_disrespectful": "Записал: нет, неуважительная",
-        }[eff]
+        return True, texts.pick(
+            f"confirm:{eff}", f"{les['date']}|{st['student_id']}", texts.CONFIRM[eff]
+        )
 
     def self_mark_all(self, tg_id: int, day: str, status: str, origin: str = "dm") -> None:
         st = self.student(tg_id)
@@ -1360,10 +1360,11 @@ class Bot:
             own = self.lessons_for_student(st, now.date().isoformat())
             if not own:
                 continue
-            text, rows = self.schedule_text(
-                st, own,
-                f"Доброе утро. Пары на {pretty_day(now.date().isoformat())}:",
+            header = (
+                f"Доброе утро. Пары на {pretty_day(now.date().isoformat())}:\n"
+                + texts.pick("morning", f"{now.date().isoformat()}|{st['student_id']}", texts.MORNING_TAIL)
             )
+            text, rows = self.schedule_text(st, own, header)
             try:
                 self.tg.send(int(st["telegram_id"]), text, keyboard(rows))
                 for les in own:
@@ -1408,7 +1409,7 @@ class Bot:
             self.tg.send(
                 self.cfg.group_chat_id,
                 f"Наш сладкий пирожочек {short(st['fio'])} с нами? 🥺\n"
-                "По данным бота сегодня ещё не отмечался.",
+                + texts.pick("nudge", f"{day}|{sid}", texts.NUDGE_LINES),
                 keyboard([
                     [("Да, с нами", f"peer:{sid}:p"), ("Нет", f"peer:{sid}:n")],
                     [("Нет, уваж.", f"peer:{sid}:r"), ("Подробнее", f"peer:{sid}:d")],
@@ -1698,9 +1699,9 @@ class Bot:
         self.db.audit(tg_id, "spravka_self", {"from": a, "to": b})
         self.tg.send(
             tg_id,
-            f"Записал: справка с {a} по {b}.\n"
-            "В эти дни не пишу тебе напоминания про пары и отметки, "
-            "а пропуски в этом периоде считаются уважительными."
+            texts.pick("spravka", f"{a}|{st['student_id']}", texts.SPRAVKA)
+            + f"\nСправка с {a} по {b}: в эти дни не пишу тебе напоминания, "
+            "пропуски в периоде считаются уважительными."
             + (f"\nУже стоявшие неуважительные перевёл в уважительные: {fixed}." if fixed else ""),
         )
         if self.cfg.owner_id and msg_id:
@@ -2046,7 +2047,10 @@ class Bot:
             return
         if self.state_text(tg_id, text):
             return
-        self.tg.send(tg_id, "Не понял. /help — список команд.")
+        self.tg.send(
+            tg_id,
+            texts.pick("unknown", f"{today_iso(self.cfg.timezone)}|{tg_id}", texts.UNKNOWN),
+        )
 
     def whoami(self, tg_id: int) -> None:
         st = self.student(tg_id)
