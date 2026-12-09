@@ -342,6 +342,18 @@ class Db:
             (lesson_id, student_id),
         ).fetchone() is not None
 
+    def iis_omissions_count(self, lesson_id: int) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) n FROM iis_omissions WHERE lesson_id=?", (lesson_id,)
+        ).fetchone()
+        return int(row["n"])
+
+    def iis_omission(self, lesson_id: int, student_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM iis_omissions WHERE lesson_id=? AND student_id=?",
+            (lesson_id, student_id),
+        ).fetchone()
+
     def add_iis_omissions(self, rows: list[dict]) -> None:
         ts = now()
         for r in rows:

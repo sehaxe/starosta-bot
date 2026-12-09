@@ -929,10 +929,12 @@ class Bot:
             present = sum(1 for sid in att if att[sid]["status"] == "present")
             absent = sum(1 for sid in att if str(att[sid]["status"]).startswith("absent_"))
             unknown = max(0, len(roster) - len(att))
+            in_iis = self.db.iis_omissions_count(int(les["lesson_id"]))
             sg = f", пг {les['subgroup']}" if les["subgroup"] else ""
             lines.append(
                 f"{i}. {lesson_clock(les)}{les['subject']} {les['lesson_type']}{sg} — "
                 f"были {present}, нет {absent}, не отм. {unknown}"
+                + (f", уже в ИИС {in_iis}" if in_iis else "")
             )
             rows.append([(f"Открыть {i}", f"open:{les['lesson_id']}")])
         rows.append([("🔄 Обновить расписание", "sync")])
@@ -1054,11 +1056,14 @@ class Bot:
         if int(st["student_id"]) not in roster_ids:
             return False, "Ты не в списке этой подгруппы"
         old = self.db.attendance_for(lesson_id).get(int(st["student_id"]))
+        omitted = self.db.already_omitted(lesson_id, int(st["student_id"]))
+        if omitted and not self.is_owner(tg_id):
+            rec = self.db.iis_omission(lesson_id, int(st["student_id"]))
+            hours = int(rec["hours"]) if rec else 2
+            return False, f"В ИИС уже стоит пропуск ({hours} ч) — снять может только деканат"
         if old and not self.is_owner(tg_id):
             if old["source"] == "starosta":
                 return False, "Староста уже отметил тебя — напиши ему, если ошибка"
-            if self.db.already_omitted(lesson_id, int(st["student_id"])):
-                return False, "Этот пропуск уже отправлен в ИИС — исправляет только староста"
         if old and (str(old["source"]).startswith("friend:") or str(old["source"]).startswith("peer:")):
             self.db.audit(tg_id, "self_override", {
                 "lesson": lesson_id,
@@ -1407,12 +1412,16 @@ class Bot:
             if not lessons:
                 continue
             has_self = False
+            open_lessons = 0
             for l in lessons:
-                rec = self.db.attendance_for(int(l["lesson_id"])).get(int(st["student_id"]))
-                if rec and str(rec["source"]) == "self":
+                lid = int(l["lesson_id"])
+                rec = self.db.attendance_for(lid).get(int(st["student_id"]))
+                if rec and str(rec["source"]).startswith("self"):
                     has_self = True
                     break
-            if has_self:
+                if not self.db.already_omitted(lid, int(st["student_id"])):
+                    open_lessons += 1
+            if has_self or open_lessons == 0:
                 continue
             targets.append(st)
         for st in targets[:self.cfg.nudge_max]:
