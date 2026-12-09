@@ -53,6 +53,14 @@ CREATE TABLE IF NOT EXISTS attendance (
     PRIMARY KEY (lesson_id, student_id)
 );
 
+CREATE TABLE IF NOT EXISTS pending_push (
+    lesson_id  INTEGER NOT NULL,
+    student_id INTEGER NOT NULL,
+    due_at     TEXT NOT NULL,
+    hours      INTEGER NOT NULL,
+    PRIMARY KEY (lesson_id, student_id)
+);
+
 CREATE TABLE IF NOT EXISTS iis_omissions (
     lesson_id  INTEGER NOT NULL,
     student_id INTEGER NOT NULL,
@@ -341,6 +349,26 @@ class Db:
             "SELECT 1 FROM iis_omissions WHERE lesson_id=? AND student_id=?",
             (lesson_id, student_id),
         ).fetchone() is not None
+
+    def queue_push(self, lesson_id: int, student_id: int, hours: int, due_at: str) -> None:
+        self.conn.execute(
+            "INSERT INTO pending_push(lesson_id,student_id,due_at,hours) VALUES(?,?,?,?) "
+            "ON CONFLICT(lesson_id,student_id) DO UPDATE SET due_at=excluded.due_at, hours=excluded.hours",
+            (lesson_id, student_id, due_at, hours),
+        )
+        self.conn.commit()
+
+    def cancel_push(self, lesson_id: int, student_id: int) -> None:
+        self.conn.execute(
+            "DELETE FROM pending_push WHERE lesson_id=? AND student_id=?",
+            (lesson_id, student_id),
+        )
+        self.conn.commit()
+
+    def due_pushes(self, moment: str) -> list[sqlite3.Row]:
+        return list(self.conn.execute(
+            "SELECT * FROM pending_push WHERE due_at<=? ORDER BY due_at", (moment,)
+        ))
 
     def iis_omissions_count(self, lesson_id: int) -> int:
         row = self.conn.execute(

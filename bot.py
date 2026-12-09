@@ -61,6 +61,7 @@ class Config:
     iis_login: str
     iis_password: str
     iis_write: bool
+    push_cooldown_min: int
     daily_hour: int
     daily_minute: int
     nudge_hour: int
@@ -84,6 +85,7 @@ class Config:
             iis_login=env("IIS_LOGIN"),
             iis_password=env("IIS_PASSWORD"),
             iis_write=env("IIS_WRITE", "0").strip() in {"1", "true", "yes"},
+            push_cooldown_min=int(env("PUSH_COOLDOWN_MIN", "10") or 10),
             daily_hour=int(env("DAILY_HOUR", "8") or 8),
             daily_minute=int(env("DAILY_MINUTE", "10") or 10),
             nudge_hour=int(env("NUDGE_HOUR", "13") or 13),
@@ -1032,6 +1034,7 @@ class Bot:
                 self.db.set_attendance(lid, sid, str(prev["status"]), str(prev["source"]))
             else:
                 self.db.delete_attendance(lid, sid)
+            self.db.cancel_push(lid, sid)
             restored += 1
         self.db.set_setting(f"undo:{tg_id}", "")
         self.db.audit(tg_id, "undo", {"restored": restored, "blocked": blocked})
@@ -1040,6 +1043,51 @@ class Bot:
         if restored:
             return True, f"Отменил: {restored}, не смог: {blocked}"
         return False, "Не смог отменить: отметку уже подтвердили"
+
+    def queue_auto_push(self, lesson_id: int, student_id: int, status: str, hours: int) -> None:
+        """В ИИС автоматически уходит только уважительный пропуск, с кулдауном.
+        Неуважительные не отправляем никогда без отдельной команды старосты.
+        """
+        if status == "absent_respectful":
+            due = (datetime.now(self.tz) + timedelta(minutes=self.cfg.push_cooldown_min))
+            self.db.queue_push(lesson_id, student_id, int(hours), due.isoformat(timespec="seconds"))
+        else:
+            self.db.cancel_push(lesson_id, student_id)
+
+    def maybe_push(self) -> None:
+        if not self.cfg.iis_write:
+            return
+        due = self.db.due_pushes(datetime.now(self.tz).isoformat(timespec="seconds"))
+        if not due:
+            return
+        self.pool.submit(self._push_worker, [dict(r) for r in due])
+
+    def _push_worker(self, rows: list[dict]) -> None:
+        try:
+            client = self.iis()
+            for row in rows:
+                lid = int(row["lesson_id"])
+                sid = int(row["student_id"])
+                hours = int(row["hours"])
+                if self.db.already_omitted(lid, sid):
+                    self.db.cancel_push(lid, sid)
+                    continue
+                rec = self.db.attendance_for(lid).get(sid)
+                if not rec or str(rec["status"]) != "absent_respectful":
+                    self.db.cancel_push(lid, sid)
+                    continue
+                try:
+                    client.create_omissions(lid, [{"student": sid, "hours": hours}])
+                except IisError as exc:
+                    LOG.warning("auto push %s/%s: %s", lid, sid, exc)
+                    continue
+                self.db.add_iis_omissions([{
+                    "lesson_id": lid, "student_id": sid, "hours": hours, "respectful": True,
+                }])
+                self.db.cancel_push(lid, sid)
+                self.db.audit(0, "iis_auto_push", {"lesson": lid, "student": sid, "hours": hours})
+        except (IisError, IisAuthError) as exc:
+            LOG.warning("auto push aborted: %s", exc)
 
     # ---- student self-marking ---------------------------------------------
     def self_mark(self, tg_id: int, lesson_id: int, status: str, origin: str = "dm",
@@ -1075,6 +1123,7 @@ class Bot:
             eff = "absent_respectful"
         source = f"self_{origin}"
         self.db.set_attendance(lesson_id, int(st["student_id"]), eff, source)
+        self.queue_auto_push(lesson_id, int(st["student_id"]), eff, les["hours"])
         self.db.note_response(lesson_id, int(st["student_id"]))
         entry = {
             "lesson_id": lesson_id,
@@ -2358,6 +2407,7 @@ class Bot:
             try:
                 self.maybe_daily()
                 self.maybe_nudge()
+                self.maybe_push()
                 self.maybe_backup()
                 self.maybe_end()
             except Exception as exc:  # noqa: BLE001
