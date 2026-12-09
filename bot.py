@@ -778,7 +778,7 @@ class Bot:
         self.db.register(tg_id, sid, subgroup, role)
         self.db.clear_state(tg_id)
         self.tg.send(tg_id, self.card(self.db.student_by_id(sid)))
-        self.tg.send(tg_id, texts.pick("welcome", str(sid), texts.WELCOME))
+        self.tg.send(tg_id, texts.pick("welcome", str(sid), texts.WELCOME, self.db))
         pending = self.db.pending_in(sid)
         if pending:
             self.tg.send(
@@ -1029,7 +1029,7 @@ class Bot:
         self.db.set_setting(f"undo:{tg_id}", "")
         self.db.audit(tg_id, "undo", {"restored": restored, "blocked": blocked})
         if restored and not blocked:
-            return True, texts.pick("undo", str(tg_id), texts.UNDO)
+            return True, texts.pick("undo", str(tg_id), texts.UNDO, self.db)
         if restored:
             return True, f"Отменил: {restored}, не смог: {blocked}"
         return False, "Не смог отменить: отметку уже подтвердили"
@@ -1078,7 +1078,7 @@ class Bot:
             self.save_undo(tg_id, "self", [entry])
         if eff == "absent_respectful" and status == "absent_disrespectful":
             return True, "У тебя активная справка — поставил уважительный пропуск"
-        return True, texts.pick(f"confirm:{eff}", str(st["student_id"]), texts.CONFIRM[eff])
+        return True, texts.pick(f"confirm:{eff}", str(st["student_id"]), texts.CONFIRM[eff], self.db)
 
     def self_mark_all(self, tg_id: int, day: str, status: str, origin: str = "dm") -> None:
         st = self.student(tg_id)
@@ -1360,7 +1360,7 @@ class Bot:
                 continue
             header = (
                 f"Доброе утро. Пары на {pretty_day(now.date().isoformat())}:\n"
-                + texts.pick("morning", str(st["student_id"]), texts.MORNING_TAIL)
+                + texts.pick("morning", str(st["student_id"]), texts.MORNING_TAIL, self.db)
             )
             text, rows = self.schedule_text(st, own, header)
             try:
@@ -1407,7 +1407,7 @@ class Bot:
             self.tg.send(
                 self.cfg.group_chat_id,
                 f"Наш сладкий пирожочек {short(st['fio'])} с нами? 🥺\n"
-                + texts.pick("nudge", str(sid), texts.NUDGE_LINES),
+                + texts.pick("nudge", str(sid), texts.NUDGE_LINES, self.db),
                 keyboard([
                     [("Да, с нами", f"peer:{sid}:p"), ("Нет", f"peer:{sid}:n")],
                     [("Нет, уваж.", f"peer:{sid}:r"), ("Подробнее", f"peer:{sid}:d")],
@@ -1697,7 +1697,7 @@ class Bot:
         self.db.audit(tg_id, "spravka_self", {"from": a, "to": b})
         self.tg.send(
             tg_id,
-            texts.pick("spravka", str(st["student_id"]), texts.SPRAVKA)
+            texts.pick("spravka", str(st["student_id"]), texts.SPRAVKA, self.db)
             + f"\nСправка с {a} по {b}: в эти дни не пишу тебе напоминания, "
             "пропуски в периоде считаются уважительными."
             + (f"\nУже стоявшие неуважительные перевёл в уважительные: {fixed}." if fixed else ""),
@@ -2045,7 +2045,7 @@ class Bot:
             return
         if self.state_text(tg_id, text):
             return
-        self.tg.send(tg_id, texts.pick("unknown", str(tg_id), texts.UNKNOWN))
+        self.tg.send(tg_id, texts.pick("unknown", str(tg_id), texts.UNKNOWN, self.db))
 
     def whoami(self, tg_id: int) -> None:
         st = self.student(tg_id)

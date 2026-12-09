@@ -135,16 +135,22 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.db.attendance_for(100)[1]["status"], "absent_respectful")
         self.assertTrue(self.db.delete_spravka(int(row["id"]), 1))
 
-    def test_texts_bag_no_repeats(self):
+    def test_texts_strict_cycle(self):
         import texts
         texts.reset_bags()
         n = len(texts.NUDGE_LINES)
-        first = [texts.pick("nudge", "1", texts.NUDGE_LINES) for _ in range(n)]
-        self.assertEqual(sorted(first), sorted(texts.NUDGE_LINES))
+        seq = [texts.pick("nudge", "1", texts.NUDGE_LINES) for _ in range(n)]
+        self.assertEqual(len(set(seq)), n)
         nxt = texts.pick("nudge", "1", texts.NUDGE_LINES)
-        self.assertNotEqual(nxt, first[-1])
-        other = [texts.pick("nudge", "2", texts.NUDGE_LINES) for _ in range(3)]
-        self.assertTrue(set(other) <= set(texts.NUDGE_LINES))
+        self.assertEqual(nxt, seq[0])
+
+    def test_texts_counter_persists(self):
+        import texts
+        texts.reset_bags()
+        first = texts.pick("nudge", "1", texts.NUDGE_LINES, self.db)
+        texts.reset_bags()
+        second = texts.pick("nudge", "1", texts.NUDGE_LINES, self.db)
+        self.assertNotEqual(first, second)
 
     def test_parse_dates(self):
         b = Bot(cfg(), self.db)

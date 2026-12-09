@@ -8,13 +8,11 @@
 from __future__ import annotations
 
 import hashlib
-import random
 import threading
 
-_bags: dict[tuple[str, str], list[str]] = {}
-_cycles: dict[tuple[str, str], int] = {}
-_last: dict[tuple[str, str], str] = {}
+_mem: dict[tuple[str, str], int] = {}
 _lock = threading.Lock()
+
 
 MORNING_TAIL = [
     "Отметься до 13:00 — и я не приду. 🐾",
@@ -76,37 +74,33 @@ UNKNOWN = [
 ]
 
 
-def pick(bucket: str, who: str, options: list[str]) -> str:
-    """Честный рандом: мешок перемешивается, варианты выпадают по одному,
-    пока не кончатся, и только потом мешок набирается заново.
+def _offset(who: str, size: int) -> int:
+    return int(hashlib.sha1(who.encode("utf-8")).hexdigest(), 16) % size
 
-    Как в Тетрисе и Spotify: без повторов подряд, но и не жёсткий цикл.
-    Мешок свой на каждую пару «повод + человек», поэтому у людей фразы
-    не синхронизированы. Порядок воспроизводим: перемешивание засеяно
-    sha1(повод + человек + номер круга).
+
+def pick(bucket: str, who: str, options: list[str], store=None) -> str:
+    """Без рандома, но и без повторов: строгий круг по списку.
+
+    Каждый человек стартует со своей позиции (sha1 от его id), дальше фразы
+    идут по порядку и повторяются только когда круг закончился. Счётчик
+    хранится в базе, поэтому перезапуск бота не сбрасывает круг.
     """
     if not options:
         return ""
     key = (bucket, str(who))
+    setting_key = f"txt:{bucket}:{who}"
     with _lock:
-        bag = _bags.get(key)
-        if not bag:
-            cycle = _cycles.get(key, 0) + 1
-            _cycles[key] = cycle
-            seed = int(hashlib.sha1(f"{bucket}|{who}|{cycle}".encode("utf-8")).hexdigest(), 16)
-            bag = list(options)
-            random.Random(seed).shuffle(bag)
-            previous = _last.get(key)
-            if previous and len(bag) > 1 and bag[-1] == previous:
-                bag[-1], bag[-2] = bag[-2], bag[-1]
-            _bags[key] = bag
-        choice = bag.pop()
-        _last[key] = choice
-        return choice
+        raw = store.setting(setting_key, "") if store is not None else ""
+        index = int(raw) if raw != "" else _mem.get(key, -1)
+        index += 1
+        if store is not None:
+            store.set_setting(setting_key, str(index))
+        else:
+            _mem[key] = index
+    start = _offset(str(who), len(options))
+    return options[(start + index) % len(options)]
 
 
 def reset_bags() -> None:
     with _lock:
-        _bags.clear()
-        _cycles.clear()
-        _last.clear()
+        _mem.clear()
