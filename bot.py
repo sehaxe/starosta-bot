@@ -62,7 +62,6 @@ class Config:
     iis_write: bool
     daily_hour: int
     daily_minute: int
-    remind_hour: int
     nudge_hour: int
     nudge_max: int
     end_hour: int
@@ -86,7 +85,6 @@ class Config:
             iis_write=env("IIS_WRITE", "0").strip() in {"1", "true", "yes"},
             daily_hour=int(env("DAILY_HOUR", "8") or 8),
             daily_minute=int(env("DAILY_MINUTE", "10") or 10),
-            remind_hour=int(env("REMIND_HOUR", "18") or 18),
             nudge_hour=int(env("NUDGE_HOUR", "13") or 13),
             nudge_max=int(env("NUDGE_MAX", "4") or 4),
             end_hour=int(env("END_HOUR", "15") or 15),
@@ -1377,39 +1375,6 @@ class Bot:
             return
         self.db.set_setting("last_daily", key)
 
-    def maybe_remind(self) -> None:
-        now = datetime.now(self.tz)
-        key = f"{now.date().isoformat()} {self.cfg.remind_hour:02d}"
-        if now.hour != self.cfg.remind_hour:
-            return
-        if self.db.setting("last_remind") == key:
-            return
-        sent = 0
-        day = now.date().isoformat()
-        for st in self.db.roster():
-            if not st["telegram_id"]:
-                continue
-            if self.db.active_spravka(int(st["student_id"]), day):
-                continue
-            lessons = self.lessons_for_student(st, day)
-            att = {int(l["lesson_id"]): self.db.attendance_for(int(l["lesson_id"])) for l in lessons}
-            unmarked = [l for l in lessons if int(st["student_id"]) not in att[int(l["lesson_id"])]]
-            if not unmarked:
-                continue
-            text, rows = self.schedule_text(
-                st, unmarked,
-                f"Эй, ты не сказал, был ли ты на парах {now.strftime('%d.%m')}. Отметься:",
-            )
-            try:
-                self.tg.send(int(st["telegram_id"]), text, keyboard(rows))
-                for les in unmarked:
-                    self.db.note_prompt(int(les["lesson_id"]), int(st["student_id"]))
-                sent += 1
-            except RuntimeError as exc:
-                LOG.warning("remind dm %s: %s", st["student_id"], exc)
-        if sent:
-            self.db.set_setting("last_remind", key)
-
     def maybe_nudge(self) -> None:
         if not self.cfg.group_chat_id:
             return
@@ -2371,7 +2336,6 @@ class Bot:
         while True:
             try:
                 self.maybe_daily()
-                self.maybe_remind()
                 self.maybe_nudge()
                 self.maybe_backup()
                 self.maybe_end()
