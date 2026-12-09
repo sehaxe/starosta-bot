@@ -135,14 +135,15 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(self.db.attendance_for(100)[1]["status"], "absent_respectful")
         self.assertTrue(self.db.delete_spravka(int(row["id"]), 1))
 
-    def test_texts_strict_cycle(self):
+    def test_texts_random_no_repeats(self):
         import texts
         texts.reset_bags()
         n = len(texts.NUDGE_LINES)
-        seq = [texts.pick("nudge", "1", texts.NUDGE_LINES) for _ in range(n)]
-        self.assertEqual(len(set(seq)), n)
-        nxt = texts.pick("nudge", "1", texts.NUDGE_LINES)
-        self.assertEqual(nxt, seq[0])
+        first = [texts.pick("nudge", "1", texts.NUDGE_LINES) for _ in range(n)]
+        self.assertEqual(len(set(first)), n)
+        second = [texts.pick("nudge", "1", texts.NUDGE_LINES) for _ in range(n)]
+        self.assertEqual(len(set(second)), n)
+        self.assertNotEqual(first[-1], second[0])
 
     def test_texts_counter_persists(self):
         import texts

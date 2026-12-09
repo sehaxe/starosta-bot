@@ -8,9 +8,11 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import random
 import threading
 
-_mem: dict[tuple[str, str], int] = {}
+_mem: dict[tuple[str, str], str] = {}
 _lock = threading.Lock()
 
 
@@ -74,31 +76,55 @@ UNKNOWN = [
 ]
 
 
-def _offset(who: str, size: int) -> int:
-    return int(hashlib.sha1(who.encode("utf-8")).hexdigest(), 16) % size
+def _load(store, key: str) -> dict | None:
+    raw = store.setting(key, "") if store is not None else _mem.get(key, "")
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(data, dict) or "order" not in data:
+        return None
+    return data
+
+
+def _save(store, key: str, data: dict) -> None:
+    raw = json.dumps(data)
+    if store is not None:
+        store.set_setting(key, raw)
+    else:
+        _mem[key] = raw
 
 
 def pick(bucket: str, who: str, options: list[str], store=None) -> str:
-    """Без рандома, но и без повторов: строгий круг по списку.
+    """Рандом без повторов: мешок индексов перемешивается и опустошается,
+    только потом набирается новый круг.
 
-    Каждый человек стартует со своей позиции (sha1 от его id), дальше фразы
-    идут по порядку и повторяются только когда круг закончился. Счётчик
-    хранится в базе, поэтому перезапуск бота не сбрасывает круг.
+    Порядок случайный, но каждая фраза выпадает ровно один раз за круг,
+    и первая фраза нового круга не совпадает с последней прошлого.
+    Состояние мешка лежит в базе, поэтому перезапуск бота его не сбрасывает.
     """
     if not options:
         return ""
-    key = (bucket, str(who))
-    setting_key = f"txt:{bucket}:{who}"
+    key = f"txt:{bucket}:{who}"
     with _lock:
-        raw = store.setting(setting_key, "") if store is not None else ""
-        index = int(raw) if raw != "" else _mem.get(key, -1)
-        index += 1
-        if store is not None:
-            store.set_setting(setting_key, str(index))
-        else:
-            _mem[key] = index
-    start = _offset(str(who), len(options))
-    return options[(start + index) % len(options)]
+        state = _load(store, key)
+        size = len(options)
+        if not state or state.get("i", 0) >= len(state.get("order") or []):
+            cycle = int((state or {}).get("cycle", 0)) + 1
+            order = list(range(size))
+            seed = int(hashlib.sha1(f"{bucket}|{who}|{cycle}".encode()).hexdigest(), 16)
+            random.Random(seed).shuffle(order)
+            last = (state or {}).get("last")
+            if last is not None and size > 1 and order[0] == last:
+                order[0], order[1] = order[1], order[0]
+            state = {"order": order, "i": 0, "cycle": cycle, "last": last}
+        idx = state["order"][state["i"]]
+        state["i"] += 1
+        state["last"] = idx
+        _save(store, key, state)
+    return options[idx % size]
 
 
 def reset_bags() -> None:

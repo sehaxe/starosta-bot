@@ -358,6 +358,10 @@ class Bot:
         sg = st["subgroup"] if st["subgroup"] else "не указана"
         return f"{st['fio']}\n{role}, подгруппа: {sg}"
 
+    def undo_menu(self, tg_id: int) -> None:
+        ok, msg = self.undo_last(tg_id)
+        self.tg.send(tg_id, msg)
+
     def main_menu(self, tg_id: int) -> None:
         st = self.student(tg_id)
         if not st:
@@ -374,8 +378,9 @@ class Bot:
         else:
             rows = [
                 ["📅 Мои пары", "✅ Отметиться"],
-                ["👥 Друзья", "⚙️ Подгруппа"],
-                ["📄 Моя справка", "ℹ️ Помощь"],
+                ["↩️ Отменить", "⚙️ Подгруппа"],
+                ["👥 Друзья", "📄 Моя справка"],
+                ["ℹ️ Помощь"],
             ]
         self.tg.send(tg_id, "Меню всегда внизу. Команды тоже работают.", reply_keyboard(rows))
 
@@ -1327,7 +1332,13 @@ class Bot:
             ]
         return "\n".join(lines), rows
 
+    def quiet(self) -> bool:
+        hour = datetime.now(self.tz).hour
+        return hour >= 20 or hour < 8
+
     def maybe_daily(self) -> None:
+        if self.quiet():
+            return
         now = datetime.now(self.tz)
         key = f"{now.date().isoformat()} {self.cfg.daily_hour:02d}:{self.cfg.daily_minute:02d}"
         if now.hour != self.cfg.daily_hour or now.minute < self.cfg.daily_minute:
@@ -1375,6 +1386,8 @@ class Bot:
         self.db.set_setting("last_daily", key)
 
     def maybe_nudge(self) -> None:
+        if self.quiet():
+            return
         if not self.cfg.group_chat_id:
             return
         now = datetime.now(self.tz)
@@ -1983,6 +1996,7 @@ class Bot:
         aliases = {
             "📅 Мои пары": self.me,
             "✅ Отметиться": self.me,
+            "↩️ Отменить": self.undo_menu,
             "📊 Сводка": self.today,
             "🔄 Расписание": self.sync,
             "📚 Темы": lambda uid: self.topics(uid, ""),
@@ -2045,7 +2059,11 @@ class Bot:
             return
         if self.state_text(tg_id, text):
             return
-        self.tg.send(tg_id, texts.pick("unknown", str(tg_id), texts.UNKNOWN, self.db))
+        self.tg.send(
+            tg_id,
+            texts.pick("unknown", str(tg_id), texts.UNKNOWN, self.db)
+            + "\n/me — отметиться, /spravka — справка, /help — всё.",
+        )
 
     def whoami(self, tg_id: int) -> None:
         st = self.student(tg_id)
@@ -2165,11 +2183,6 @@ class Bot:
                     "p": "present", "r": "absent_respectful", "n": "absent_disrespectful"
                 }[parts[2]], origin)
                 self.tg.answer(cb_id, msg, not ok)
-                if ok:
-                    self.tg.send(
-                        tg_id, msg,
-                        keyboard([[("↩️ Отменить", "undo")]]),
-                    )
                 return
             if parts[0] == "all":
                 if not self.student(tg_id):
