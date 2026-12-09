@@ -65,6 +65,7 @@ class Config:
     daily_hour: int
     daily_minute: int
     nudge_hour: int
+    nudge_minute: int
     nudge_max: int
     end_hour: int
     end_minute: int
@@ -88,7 +89,8 @@ class Config:
             push_cooldown_min=int(env("PUSH_COOLDOWN_MIN", "10") or 10),
             daily_hour=int(env("DAILY_HOUR", "8") or 8),
             daily_minute=int(env("DAILY_MINUTE", "10") or 10),
-            nudge_hour=int(env("NUDGE_HOUR", "13") or 13),
+            nudge_hour=int(env("NUDGE_HOUR", "11") or 11),
+            nudge_minute=int(env("NUDGE_MINUTE", "30") or 30),
             nudge_max=int(env("NUDGE_MAX", "4") or 4),
             end_hour=int(env("END_HOUR", "15") or 15),
             end_minute=int(env("END_MINUTE", "0") or 0),
@@ -1445,8 +1447,8 @@ class Bot:
         if not self.cfg.group_chat_id:
             return
         now = datetime.now(self.tz)
-        key = f"{now.date().isoformat()} {self.cfg.nudge_hour:02d}"
-        if now.hour != self.cfg.nudge_hour:
+        key = f"{now.date().isoformat()} {self.cfg.nudge_hour:02d}:{self.cfg.nudge_minute:02d}"
+        if now.hour != self.cfg.nudge_hour or now.minute < self.cfg.nudge_minute:
             return
         if self.db.setting("last_nudge") == key:
             return

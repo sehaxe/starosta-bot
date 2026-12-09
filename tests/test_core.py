@@ -12,7 +12,7 @@ def cfg() -> Config:
         token="x", group_chat_id=-1, group_thread_id=0, owner_id=1,
         headman_fio="Дерновский Арсений Павлович", group_name="658304",
         iis_login="", iis_password="", iis_write=False, push_cooldown_min=10,
-        daily_hour=8, daily_minute=10, nudge_hour=13, nudge_max=4,
+        daily_hour=8, daily_minute=10, nudge_hour=11, nudge_minute=30, nudge_max=4,
         end_hour=15, end_minute=0, timezone="Europe/Minsk",
     )
 
